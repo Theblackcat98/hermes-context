@@ -1,0 +1,5 @@
+name: hermes-context
+version: "0.1.0"
+description: "Context — a live breakdown of everything Hermes injects into a chat: system prompt tiers, tool schemas, skills index, memory, project rules, and every message and tool result in the working context. Backend for the hermes-context Desktop/Webapp page."
+author: Theblackcat98
+requires_env: []

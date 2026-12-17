@@ -1,0 +1,9 @@
+{
+  "name": "hermes-context",
+  "label": "Context",
+  "description": "OpenCode-style context window breakdown for Hermes chats.",
+  "icon": "gauge",
+  "version": "0.1.0",
+  "tab": { "path": "/hermes-context", "hidden": true },
+  "api": "plugin_api.py"
+}
