@@ -5,13 +5,18 @@ same layout as OpenCode Desktop's **Context** tab: header ring + gauge, proporti
 treemap, growth-over-time strip, and a two-group ledger (Session vs Setup & rules) with
 drilldown and a raw-context viewer.
 
-> **Also in this repo:** `token-lens/` — the Token Lens Webapp/Desktop page, restyled to the
-> same OpenCode Context design language (treemap, ledger rows, hero header, drilldown
-> dialog). It is the UI half only: its recorder/FastAPI backend is developed upstream
-> (`patrickluvsoj/hermes-token-lens`, which ships no license, so its code is not distributed
-> from here) — install the backend from the Hermes plugin catalog or your own fork, then
-> drop this `plugin.js` into `$HERMES_HOME/desktop-plugins/token-lens/`. `./install.sh`
-> handles both plugins and installs whichever halves exist.
+> **Also in this repo:** `token-lens/` — the Token Lens Webapp/Desktop page in the same
+> OpenCode Context design language, plus an **original read-only backend** for it
+> (`backend/dashboard/plugin_api.py`): windowed summaries, the calibrated category
+> decomposition, stacked time series, per-model totals, per-session drilldowns and
+> deterministic reduction findings computed straight from the recorder's `token_lens.db`
+> (billed = input + output + cache_read + cache_write; a call is *exact* when the recorder
+> calibrated its estimates against provider usage). No LLM: the AI-evaluated suggestion
+> engine, the suggestion lifecycle (mark-done / dismiss / acted-on measuring / refresh
+> runs) and the transcript backfill are upstream features and are deliberately not
+> included. Recording still comes from the upstream recorder hooks — install `token-lens`
+> from the Hermes plugin catalog (or your fork) first, then let `./install.sh` overlay
+> this repo's UI + backend on top of it.
 
 
 Nothing here calls a model provider. The backend is a read-only pass over the active profile's

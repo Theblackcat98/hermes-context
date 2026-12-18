@@ -4,30 +4,24 @@
  *
  *   $HERMES_HOME/desktop-plugins/token-lens/plugin.js
  *
- * Data still comes from the agent plugin's existing backend (token-lens/
- * dashboard/plugin_api.py, mounted at /api/plugins/token-lens/) through
- * `ctx.rest`. No new endpoints, no build step, no backend changes.
+ * Pairs with this repo's own read-only backend (token-lens/backend/) which
+ * serves analytics over the recorder's token_lens.db: summary, categories,
+ * timeseries, by-model, per-session drilldowns and DETERMINISTIC reduction
+ * findings only. The AI-evaluated suggestion engine and the suggestion
+ * lifecycle (mark-done / dismiss / acted-on measuring / refresh runs) and the
+ * transcript backfill are not part of this plugin and were stripped from the
+ * UI. Recording itself still comes from the upstream recorder hooks.
  *
- * What changed vs the previous port (visual only — the information
- * architecture keeps the approved D-decisions):
- *   - OpenCode Context visual system: 13px base type, hero header with a
- *     cache-hit ring, 4px proportional rail, ghost buttons, .5px ledger
- *     rows, chip selectors, dotgrid chart cards, dialog modals, skeletons,
- *     prefers-reduced-motion, 640/420px collapse
- *   - "Where tokens go" is now a squarified treemap in a tray (same
- *     Bruls-Huizing-van Wijk layout as hermes-context), with the same
- *     two-tier hover/selection dimming; D14 palette slots unchanged
- *   - suggestion siblings, acted-on strip and by-model all render as
- *     Context-style ledger rows instead of tables/cards
- *   - session drilldown moved into a Context-style dialog
- *   - window pills moved into the topbar as chips (they still scope
- *     analytics only; the suggestion block stays window-independent)
- *   - button min-height reset carried over from the hermes-context QA fix
- *     (mobile host inflation) and the dark-text-on-accent rule for primary
- *     buttons (--ui-accent is near-white in dark themes)
+ * Visual system (same as hermes-context): 13px base type, hero header with a
+ * cache-hit ring, 4px proportional rail, ghost buttons, .5px ledger rows,
+ * chip selectors, dotgrid chart cards, dialog modals, skeletons,
+ * prefers-reduced-motion, 640/420px collapse; squarified treemap with
+ * two-tier hover/selection dimming; D14 palette slots unchanged; button
+ * min-height reset (mobile host inflation) and dark-text-on-accent primary
+ * buttons (--ui-accent is near-white in dark themes).
  */
 
-import { createElement as h, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createElement as h, useCallback, useEffect, useRef, useState } from 'react'
 import {
   PALETTE_AREA,
   ROUTES_AREA,
@@ -45,38 +39,25 @@ let rest = null
 const S = {
   tabTitle: 'Token Lens',
   wasteMapHeading: 'Where tokens go',
-  overTimeHeading: 'Tokens over time',
   byModelHeading: 'By model',
   calibBadge: 'calibrated',
   estBadge: '~estimated',
   exactBadge: 'exact',
   emptyWindow: 'No recorded calls in this window yet',
   firstRunTitle: 'No data recorded yet.',
-  firstRunBody: 'Run a Hermes session — or import your last 30 days.',
-  firstRunButton: 'Import 30 days of history',
+  firstRunBody: 'Run a Hermes session — the recorder picks it up automatically.',
   recorderBanner: "Token Lens isn't recording — restart your gateway/CLI session (hooks load at process start).",
-  breakerBanner: 'Recording paused after repeated errors — see /health.',
   gatePreData: (n, min) => `Findings appear after ${min} recorded sessions — ${n}/${min} so far.`,
-  gateSplit: (n, min) =>
-    n >= min
-      ? 'Deterministic findings below · AI-evaluated suggestions active'
-      : `Deterministic findings below · AI-evaluated suggestions unlock at ${min} sessions (${n}/${min})`,
-  refreshQueued: 'refresh queued — runs at next session activity',
+  findingsNote: 'Deterministic findings only — AI evaluation is not part of this backend.',
   copied: 'Copied ✓',
   copyPlan: 'Copy plan',
-  dismiss: 'Dismiss',
-  markDone: 'Mark done',
-  actedHeading: 'Acted on',
-  actedObservedLabel: 'change since acted',
-  measuring: (n, need) => `measuring… (${n} of ${need} sessions)`,
-  noBaseline: 'no pre-action baseline',
   dailyHeading: 'Daily tokens by category',
   perSessionHeading: 'Tokens by session',
   hatchedLegend: 'hatched = estimated',
   errorRetry: "Couldn't load · Retry",
   suggUnavailable: "Couldn't load suggestions",
   dbNewer:
-    'Token Lens database was written by a NEWER plugin version. Upgrade the plugin (git pull + restart) or remove ~/.hermes/token_lens.db.'
+    'Token Lens database schema not recognised — upgrade or reinstall the plugin.'
 }
 
 // ── number formatting (hermes-context style) ──────────────────────────────
@@ -95,7 +76,6 @@ function fmtPct(frac) {
   if (p > 0 && p < 1) return '<1%'
   return Math.round(p) + '%'
 }
-const errText = e => String((e && (e.message || e)) || 'unknown').replace(/^\d+:\s*/, '')
 const is409 = e => Boolean(e) && (e.status === 409 || /(^|\D)409(\D|$)/.test(String(e.message || e)))
 
 // ── D14 fixed palette slots (assignment pinned; unattributed always gray) ─
@@ -653,7 +633,7 @@ function PrecisionTag({ precision, estimatedSharePct }) {
       className: 'tl-tag ' + (exact ? 'exact' : 'est'),
       title: exact
         ? 'matches Analytics → Usage'
-        : (estimatedSharePct || 0) + '% of tokens in this window are estimated (backfill/no-usage)'
+        : (estimatedSharePct || 0) + '% of tokens in this window are estimated (no provider usage)'
     },
     exact ? S.exactBadge : S.estBadge
   )
@@ -747,42 +727,26 @@ function CategoryLedger({ entries, total, sel, hov, onSel, onEnter, onLeave, exp
 }
 
 // ── suggestions ───────────────────────────────────────────────────────────
-function PlanActions({ sugg, onChanged }) {
+function CopyPlanButton({ sugg }) {
   const [copied, setCopied] = useState(false)
-  const [busy, setBusy] = useState(false)
 
   const copy = () => {
-    const done = () => {
-      setCopied(true)
-      setTimeout(() => setCopied(false), 2000)
-    }
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(sugg.plan_md || '').then(done).catch(() => {})
+      navigator.clipboard.writeText(sugg.plan_md || '').then(() => {
+        setCopied(true)
+        setTimeout(() => setCopied(false), 2000)
+      })
     }
-  }
-
-  const post = verb => {
-    setBusy(true)
-    rest(`/suggestions/${sugg.id}/${verb}`, { method: 'POST' })
-      .then(() => onChanged())
-      .catch(() => {})
-      .finally(() => setBusy(false))
   }
 
   return h(
     'div',
     { className: 'tl-actions' },
-    h(
-      'button',
-      { type: 'button', className: 'tl-btn primary', onClick: copy },
-      copied ? S.copied : S.copyPlan
-    ),
-    h('button', { type: 'button', className: 'tl-btn', onClick: () => post('done'), disabled: busy }, S.markDone),
-    h('button', { type: 'button', className: 'tl-btn', onClick: () => post('dismiss'), disabled: busy }, S.dismiss)
+    h('button', { type: 'button', className: 'tl-btn primary', onClick: copy }, copied ? S.copied : S.copyPlan)
   )
 }
 
-function TopSuggestion({ sugg, onChanged }) {
+function TopSuggestion({ sugg }) {
   const evidence = String(sugg.evidence || '').split('\n')
   return h(
     'div',
@@ -794,11 +758,11 @@ function TopSuggestion({ sugg, onChanged }) {
       .slice(1)
       .map((line, i) => h('div', { key: i, className: 'tl-ev' }, line)),
     h('div', { className: 'tl-plan' }, sugg.plan_md),
-    h(PlanActions, { sugg, onChanged })
+    h(CopyPlanButton, { sugg })
   )
 }
 
-function SiblingRow({ sugg, expanded, onToggle, onChanged }) {
+function SiblingRow({ sugg, expanded, onToggle }) {
   return h(
     'div',
     null,
@@ -826,40 +790,9 @@ function SiblingRow({ sugg, expanded, onToggle, onChanged }) {
           { className: 'tl-sub' },
           h('div', { className: 'tl-ev' }, sugg.evidence),
           h('div', { className: 'tl-plan' }, sugg.plan_md),
-          h(PlanActions, { sugg, onChanged })
+          h(CopyPlanButton, { sugg })
         )
       : null
-  )
-}
-
-function ActedOnStrip({ acted }) {
-  if (!acted || !acted.length) return null
-  return h(
-    'div',
-    { className: 'tl-group' },
-    h('div', { className: 'tl-group-h' }, h('span', null, S.actedHeading)),
-    h(
-      'div',
-      { className: 'tl-rows' },
-      acted.map(a => {
-        const o = a.observed || {}
-        let observed
-        if (o.state === 'measured') {
-          observed = `${o.pct > 0 ? '+' : ''}${Math.round(o.pct)}% (${fmtTok(Math.abs(o.abs_per_session))}/session) — ${S.actedObservedLabel}`
-        } else if (o.state === 'no_baseline') {
-          observed = S.noBaseline
-        } else {
-          observed = S.measuring(o.post_sessions || 0, o.needed || 5)
-        }
-        return h(
-          'div',
-          { key: a.id, className: 'tl-acted-row' },
-          h('span', { className: 't' }, a.title),
-          h('span', { className: 'tl-num tl-muted' }, 'predicted −' + a.est_savings_pct + '%'),
-          h('span', { className: 'tl-num', style: { color: 'var(--tl-text)' } }, observed)
-        )
-      })
-    )
   )
 }
 
@@ -922,9 +855,9 @@ function StackedBars({ data, heading, onBarClick }) {
       h(
         'div',
         { className: 'tl-axis tl-num' },
-        h('span', null, bars.length ? String(bars[0].label) : ''),
+        h('span', null, bars.length ? String(bars[0].label).slice(-8) : ''),
         h('span', null, bars.length > 1 && peakIdx >= 0 ? `peak ${fmtTok(max)}` : ''),
-        h('span', { className: 'r' }, bars.length ? String(bars[bars.length - 1].label) : '')
+        h('span', { className: 'r' }, bars.length ? String(bars[bars.length - 1].label).slice(-8) : '')
       )
     ),
     h('div', { className: 'tl-foot' }, h('span', null, S.hatchedLegend))
@@ -1038,63 +971,13 @@ function Drilldown({ sessionId, onClose }) {
   )
 }
 
-// ── first run (one-click 30-day backfill + progress) ──────────────────────
-function FirstRun({ onDataAppeared }) {
-  const [job, setJob] = useState(null)
-  const [startErr, setStartErr] = useState(null)
-  const notified = useRef(false)
-
-  const status = useQuery({
-    queryKey: ['token-lens', 'backfill-status'],
-    queryFn: () => rest('/backfill/status'),
-    enabled: Boolean(job),
-    refetchInterval: query => {
-      const j = (query.state.data && query.state.data.job) || job
-      return j && j.state === 'running' ? 800 : false
-    },
-    refetchOnWindowFocus: false
-  })
-
-  const cur = (status.data && status.data.job) || job
-
-  useEffect(() => {
-    if (cur && cur.state === 'done' && !notified.current) {
-      notified.current = true
-      onDataAppeared()
-    }
-  }, [cur && cur.state])
-
-  const start = () => {
-    setStartErr(null)
-    rest('/backfill', { method: 'POST' })
-      .then(r => setJob(r.job))
-      .catch(e => setStartErr(errText(e)))
-  }
-
-  let body
-  if (cur == null) {
-    body = h(
-      'div',
-      null,
-      h('button', { type: 'button', className: 'tl-btn primary big', onClick: start }, S.firstRunButton),
-      startErr
-        ? h('div', { className: 'tl-muted', style: { marginTop: 8, fontSize: 12 } }, startErr)
-        : null
-    )
-  } else if (cur.state === 'running') {
-    body = h('div', { className: 'tl-num tl-muted' }, 'Analyzing session ' + (cur.done || 0) + (cur.total ? ' of ' + cur.total : '') + '…')
-  } else if (cur.state === 'failed') {
-    body = h('div', { className: 'tl-muted' }, 'Import failed: ' + (cur.error || 'unknown'))
-  } else {
-    body = h('div', { className: 'tl-muted' }, 'Imported ' + (cur.sessions || 0) + ' sessions ✓')
-  }
-
+// ── first run ─────────────────────────────────────────────────────────────
+function FirstRun() {
   return h(
     'div',
     { className: 'tl-status' },
     h('div', { className: 't' }, S.firstRunTitle),
-    h('div', { className: 'd' }, S.firstRunBody),
-    body
+    h('div', { className: 'd' }, S.firstRunBody)
   )
 }
 
@@ -1104,7 +987,6 @@ function TokenLensBody() {
   const [window_, setWindow] = useState('7d')
   const [drill, setDrill] = useState(null)
   const [expandedRow, setExpandedRow] = useState(null)
-  const [refreshMsg, setRefreshMsg] = useState(null)
   const [selCat, setSelCat] = useState(null)
   const [catExpanded, setCatExpanded] = useState({})
   const [hovCat, enterCat, leaveCat, resetCat] = useGraceHover()
@@ -1160,14 +1042,7 @@ function TokenLensBody() {
     refetchOnWindowFocus: false
   })
 
-  const invalidateAll = () => qc.invalidateQueries({ queryKey: ['token-lens'] })
   const reloadSugg = () => qc.invalidateQueries({ queryKey: ['token-lens', 'suggestions'] })
-
-  const manualRefresh = () => {
-    rest('/suggestions/refresh', { method: 'POST' })
-      .then(r => setRefreshMsg((r && r.message) || S.refreshQueued))
-      .catch(e => setRefreshMsg(errText(e)))
-  }
 
   if (is409(summarySt.error)) {
     return h('div', { className: 'tl-root' }, h('div', { className: 'tl-status danger', role: 'alert' }, h('div', { className: 'd' }, S.dbNewer)))
@@ -1221,8 +1096,14 @@ function TokenLensBody() {
     metaSt.data
       ? h(
           'span',
-          { className: 'tl-meta tl-num', title: 'Plugin overhead and analyzer versions' },
-          `overhead ${fmtTok(metaSt.data.overhead_tokens_week)} tok/wk · analyzer v${metaSt.data.analyzer_version} · rules v${metaSt.data.rules_version}`
+          { className: 'tl-meta tl-num', title: 'Analyzer versions' },
+          [
+            metaSt.data.overhead_tokens_week != null ? `overhead ${fmtTok(metaSt.data.overhead_tokens_week)} tok/wk` : null,
+            metaSt.data.analyzer_version != null ? `analyzer v${metaSt.data.analyzer_version}` : null,
+            metaSt.data.rules_version != null ? `rules v${metaSt.data.rules_version}` : null
+          ]
+            .filter(Boolean)
+            .join(' · ')
         )
       : null
   )
@@ -1230,8 +1111,6 @@ function TokenLensBody() {
   const banners = []
   if (health.recorder_warning) {
     banners.push(h('div', { key: 'rec', className: 'tl-status warn', role: 'alert' }, h('div', { className: 'd' }, S.recorderBanner)))
-  } else if (health.breaker && health.breaker.tripped) {
-    banners.push(h('div', { key: 'brk', className: 'tl-status warn', role: 'alert' }, h('div', { className: 'd' }, S.breakerBanner)))
   }
 
   // hero header: window totals with the Context header grammar
@@ -1268,20 +1147,6 @@ function TokenLensBody() {
         h('span', { className: 'tl-num', style: { fontSize: 13, color: 'var(--tl-text2)' } }, fmtInt(summary.api_calls) + ' calls'),
         h('span', { className: 'tl-dot' }),
         h('span', { className: 'tl-num', style: { fontSize: 13, color: 'var(--tl-text2)' } }, fmtInt(summary.sessions) + ' sessions')
-      ),
-      h(
-        'div',
-        { className: 'tl-head-r' },
-        h(
-          'button',
-          {
-            type: 'button',
-            className: 'tl-btn',
-            onClick: manualRefresh,
-            title: 'Queue a suggestion re-scan (runs at next session activity)'
-          },
-          'Refresh suggestions'
-        )
       )
     )
   }
@@ -1324,7 +1189,7 @@ function TokenLensBody() {
             'div',
             null,
             top
-              ? h(TopSuggestion, { sugg: top, onChanged: reloadSugg })
+              ? h(TopSuggestion, { sugg: top })
               : h(
                   'div',
                   null,
@@ -1333,12 +1198,10 @@ function TokenLensBody() {
                     { className: 'tl-gate' },
                     gates.detector && !gates.detector.open
                       ? S.gatePreData(gates.observed_sessions || 0, gates.detector.min_sessions || 3)
-                      : S.gateSplit(gates.observed_sessions || 0, (gates.llm || {}).min_sessions || 10)
+                      : S.findingsNote
                   )
                 ),
-            top && gates.llm && !gates.llm.open
-              ? h('div', { className: 'tl-gate' }, S.gateSplit(gates.observed_sessions || 0, gates.llm.min_sessions || 10))
-              : null,
+            h('div', { className: 'tl-gate' }, S.findingsNote),
             restSuggs.length > 0
               ? h(
                   'div',
@@ -1348,19 +1211,9 @@ function TokenLensBody() {
                       key: sg.id,
                       sugg: sg,
                       expanded: expandedRow === sg.id,
-                      onToggle: () => setExpandedRow(expandedRow === sg.id ? null : sg.id),
-                      onChanged: reloadSugg
+                      onToggle: () => setExpandedRow(expandedRow === sg.id ? null : sg.id)
                     })
                   )
-                )
-              : null,
-            sugg && h(ActedOnStrip, { acted: sugg.acted_on }),
-            sugg
-              ? h(
-                  'div',
-                  { className: 'tl-foot' },
-                  h('span', null, refreshMsg || (sugg.refresh && sugg.refresh.status === 'running' ? 'refresh running…' : sugg.refresh && sugg.refresh.status === 'skipped' && sugg.refresh.reason ? 'last refresh skipped: ' + sugg.refresh.reason : '')),
-                  sugg.hidden_count > 0 ? h('span', null, `${sugg.hidden_count} below quality bar`) : null
                 )
               : null
           ),
@@ -1398,7 +1251,7 @@ function TokenLensBody() {
     topbar,
     banners,
     firstRun
-      ? h(FirstRun, { onDataAppeared: invalidateAll })
+      ? h(FirstRun, null)
       : [
           hero,
           hero ? rail : null,

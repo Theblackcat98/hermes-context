@@ -1,0 +1,9 @@
+{
+  "name": "token-lens",
+  "label": "Token Lens",
+  "description": "Where your tokens go, calibrated to billed totals — with deterministic findings to cut waste.",
+  "icon": "graph",
+  "version": "0.2.0",
+  "tab": { "path": "/token-lens", "hidden": true },
+  "api": "plugin_api.py"
+}

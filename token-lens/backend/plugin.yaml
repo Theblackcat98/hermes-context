@@ -1,0 +1,16 @@
+name: token-lens
+version: "0.2.0"
+description: "Token Lens — token consumption analytics with deterministic reduction findings. Reads the recorder database read-only and decomposes billed usage into categories calibrated to provider totals. This backend ships the analytics API and the Webapp page; the recorder hooks and the AI-evaluated suggestion engine stay upstream."
+author: Theblackcat98
+hooks:
+  - pre_api_request
+  - post_api_request
+  - pre_llm_call
+  - on_session_start
+  - on_session_finalize
+provides_hooks:
+  - on_session_finalize
+  - on_session_start
+  - post_api_request
+  - pre_api_request
+  - pre_llm_call
