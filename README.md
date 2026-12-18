@@ -5,6 +5,15 @@ same layout as OpenCode Desktop's **Context** tab: header ring + gauge, proporti
 treemap, growth-over-time strip, and a two-group ledger (Session vs Setup & rules) with
 drilldown and a raw-context viewer.
 
+> **Also in this repo:** `token-lens/` — the Token Lens Webapp/Desktop page, restyled to the
+> same OpenCode Context design language (treemap, ledger rows, hero header, drilldown
+> dialog). It is the UI half only: its recorder/FastAPI backend is developed upstream
+> (`patrickluvsoj/hermes-token-lens`, which ships no license, so its code is not distributed
+> from here) — install the backend from the Hermes plugin catalog or your own fork, then
+> drop this `plugin.js` into `$HERMES_HOME/desktop-plugins/token-lens/`. `./install.sh`
+> handles both plugins and installs whichever halves exist.
+
+
 Nothing here calls a model provider. The backend is a read-only pass over the active profile's
 `state.db` (stored system prompt, tool pin, messages) plus Hermes' own
 `session.context_breakdown` RPC for the live gauge.
