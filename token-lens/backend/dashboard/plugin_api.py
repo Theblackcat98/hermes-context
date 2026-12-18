@@ -1,31 +1,33 @@
-"""Token Lens — original read-only backend for the Token Lens Webapp page.
+"""Token Lens — analytics over Hermes' own session database.
 
-Reads ``$HERMES_HOME/token_lens.db`` (the recorder's SQLite database) with a
-read-only connection and serves everything the page renders: windowed
-summaries, the calibrated category decomposition, stacked time series,
-per-model totals, per-session drilldowns and deterministic reduction findings.
+Reads ``$HERMES_HOME/state.db`` read-only and serves everything the page
+renders: windowed summaries, the per-session category decomposition, stacked
+time series, per-model totals, per-session drilldowns and deterministic
+reduction findings. There is no recorder, no hooks, no LLM and no billing
+pipeline: every usage figure comes from Hermes itself.
 
-There is no LLM here and there are no writes: the AI-evaluated suggestion
-engine, the suggestion lifecycle (mark-done / dismiss / acted-on measuring)
-and the transcript backfill are deliberately not part of this backend.
+Data sources (all provider-reported, persisted by Hermes):
 
-Billing semantics (measured against the recorder's own rows):
+* ``sessions``            — per session: input / output / cache_read /
+  cache_write / reasoning tokens, api_call_count, message_count, model,
+  timestamps, title, platform.
+* ``session_model_usage`` — per session × model × task aggregates (by-model).
+* ``messages``            — the transcript, walked with the same rough
+  ``ceil(bytes/4)`` estimator the Context plugin uses, to decompose the
+  prompt side into history / tool results / system prompt.
+* ``system_prompts``      — prompt text by hash, for the system-prompt bucket.
 
-* ``actual_input`` excludes cached prompt tokens; ``actual_cache_read`` is the
-  cached share. Billed tokens for a call are
-  ``input + output + cache_read + cache_write``.
-* ``buckets_json`` holds the per-call category decomposition, calibrated so
-  the buckets sum to ``input + output + cache_read + cache_write + reasoning``.
-* A call counts as *exact* when the recorder calibrated its section estimates
-  against provider usage (``est_section_total > 0`` and ``calib_scale > 0``);
-  everything else (backfill rows, calls recorded without usage) is treated as
-  *estimated*.
+The prompt-side categories are text estimates scaled so the session's
+categories sum to its real provider-reported prompt tokens; whatever the
+estimate misses lands in ``unattributed`` (tool schemas, skills, memory and
+estimator error). Output and reasoning buckets are the real figures.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -36,12 +38,12 @@ from fastapi import APIRouter, HTTPException, Query
 router = APIRouter()
 
 _DAY = 86_400
-_RECORDER_STALE_S = 2 * 3_600
-_REQUIRED_TABLES = ("api_calls", "session_rollups")
+_LONG_SESSION_PROMPT = 1_500_000
+_DECOMPOSE_LIMIT = 60
 
-# Top-level categories the recorder writes. Longer dotted keys are children of
-# the longest matching prefix (e.g. ``tool_schemas.mcp.context7`` is a child of
-# ``tool_schemas.mcp``).
+_SESSIONS_WHERE = "COALESCE(api_call_count,0) > 0 AND COALESCE(hidden,0) = 0"
+
+# top-level categories this backend emits (token-lens D14 palette keys)
 KNOWN_TOP = (
     "history.user",
     "history.assistant",
@@ -57,6 +59,8 @@ KNOWN_TOP = (
     "other",
 )
 
+_DECOMP_CACHE: Dict[str, Tuple[int, Dict[str, Any]]] = {}
+
 
 # ── connection ───────────────────────────────────────────────────────────────
 
@@ -65,125 +69,188 @@ def _root() -> Path:
 
 
 def _connect() -> sqlite3.Connection:
-    path = _root() / "token_lens.db"
+    path = _root() / "state.db"
     if not path.exists():
-        raise HTTPException(status_code=404, detail="token_lens.db not found — is the recorder installed?")
+        raise HTTPException(status_code=404, detail="state.db not found")
     conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
     conn.row_factory = sqlite3.Row
-    names = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    if not set(_REQUIRED_TABLES).issubset(names):
-        conn.close()
-        raise HTTPException(status_code=409, detail="token_lens.db schema not recognised — recorder too old or too new")
     return conn
 
 
 # ── windows ──────────────────────────────────────────────────────────────────
 
-def _window_span(window: str) -> Optional[float]:
+def _since(window: str) -> Optional[float]:
     if window == "24h":
         return time.time() - _DAY
-    if window in ("7d", "week"):
-        return time.time() - 7 * _DAY
-    return None  # 'session' and anything unknown: scoped below
+    if window in ("7d", "week", "30d"):
+        return time.time() - {"30d": 30 * _DAY}.get(window, 7 * _DAY)
+    return None  # 'session' → latest session only
 
 
-def _scope_sql(window: str, params: List[Any]) -> str:
-    span = _window_span(window)
-    if span is not None:
-        params.append(span)
-        return " AND ts >= ?"
-    if window == "session":
-        return " AND session_id = (SELECT session_id FROM api_calls ORDER BY ts DESC LIMIT 1)"
-    return ""
-
-
-# ── aggregation helpers ──────────────────────────────────────────────────────
-
-_BILLED = (
-    "COALESCE(actual_input,0) + COALESCE(actual_output,0)"
-    " + COALESCE(actual_cache_read,0) + COALESCE(actual_cache_write,0)"
-)
-_EXACT = "COALESCE(est_section_total,0) > 0 AND COALESCE(calib_scale,0) > 0"
-
-
-def _split_bucket_key(key: str) -> Tuple[str, Optional[str]]:
-    """('tool_schemas.mcp.context7') -> ('tool_schemas.mcp', 'context7')"""
-    if key in KNOWN_TOP:
-        return key, None
-    for top in sorted(KNOWN_TOP, key=len, reverse=True):
-        if key.startswith(top + "."):
-            return top, key[len(top) + 1:]
-    return key, None
-
-
-def _bucket_rows(conn: sqlite3.Connection, window: str) -> List[sqlite3.Row]:
+def _session_rows(conn: sqlite3.Connection, window: str, limit: Optional[int] = None) -> List[sqlite3.Row]:
     params: List[Any] = []
-    sql = (
-        "SELECT buckets_json, CASE WHEN " + _EXACT + " THEN 0 ELSE 1 END AS estimated"
-        " FROM api_calls WHERE 1=1" + _scope_sql(window, params)
-    )
+    sql = f"SELECT * FROM sessions WHERE {_SESSIONS_WHERE}"
+    since = _since(window)
+    if since is not None:
+        sql += " AND COALESCE(started_at,0) >= ?"
+        params.append(since)
+    else:
+        sid = conn.execute(
+            f"SELECT id FROM sessions WHERE {_SESSIONS_WHERE} ORDER BY COALESCE(started_at,0) DESC LIMIT 1"
+        ).fetchone()
+        if sid is None:
+            return []
+        sql += " AND id = ?"
+        params.append(sid["id"])
+    sql += " ORDER BY COALESCE(started_at,0) DESC"
+    if limit:
+        sql += " LIMIT ?"
+        params.append(limit)
     return list(conn.execute(sql, params))
 
 
-def _aggregate_buckets(rows: List[sqlite3.Row]) -> Dict[str, Any]:
+# ── token estimate (same formula as Hermes' estimate_tokens_rough) ───────────
+
+_CHARS_PER_TOKEN = 4
+_CJK_DENSE_RE = re.compile("[\u1100-\u11ff\u2e80-\u9fff\ua960-\ua97f\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]")
+
+
+def est_tokens(text: Any) -> int:
+    if not text:
+        return 0
+    text = str(text)
+    if text.isascii():
+        return (len(text) + 3) // _CHARS_PER_TOKEN
+    stripped = _CJK_DENSE_RE.sub("", text)
+    dense = len(text) - len(stripped)
+    return dense + ((len(stripped.encode("utf-8", "replace")) + 3) // _CHARS_PER_TOKEN)
+
+
+# ── per-session decomposition ────────────────────────────────────────────────
+
+def _message_rows(conn: sqlite3.Connection, sid: str) -> List[sqlite3.Row]:
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
+    where = ["session_id = ?"]
+    if "active" in cols:
+        where.append("COALESCE(active, 1) = 1")
+    if "compacted" in cols:
+        where.append("COALESCE(compacted, 0) = 0")
+    rows = conn.execute(f"SELECT * FROM messages WHERE {' AND '.join(where)} ORDER BY id ASC", (sid,)).fetchall()
+    return [r for r in rows if (r["role"] if "role" in r.keys() else "") != "session_meta"]
+
+
+def _parse_tool_calls(raw: Any) -> List[dict]:
+    if not raw:
+        return []
+    try:
+        val = json.loads(raw) if isinstance(raw, str) else raw
+    except (ValueError, TypeError):
+        return []
+    return [c for c in val if isinstance(c, dict)] if isinstance(val, list) else []
+
+
+def _system_prompt(conn: sqlite3.Connection, sess: sqlite3.Row) -> str:
+    keys = set(sess.keys())
+    key = sess["system_prompt_hash"] if "system_prompt_hash" in keys else None
+    text = sess["system_prompt"] if "system_prompt" in keys else None
+    if key and isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key):
+        r = conn.execute("SELECT prompt FROM system_prompts WHERE hash = ?", (key,)).fetchone()
+        if r and r[0]:
+            return str(r[0])
+    return str(text) if text else ""
+
+
+def _decompose(conn: sqlite3.Connection, sess: sqlite3.Row) -> Dict[str, Any]:
+    """Category split for one session, calibrated to its real provider totals."""
+    sid = sess["id"]
+    rev = int(sess["transcript_revision"] or 0) if "transcript_revision" in sess.keys() else 0
+    hit = _DECOMP_CACHE.get(sid)
+    if hit and hit[0] == rev:
+        return hit[1]
+
+    est: Dict[str, float] = {"history.user": 0.0, "history.assistant": 0.0, "tool_results": 0.0}
+    est["system_prompt"] = float(est_tokens(_system_prompt(conn, sess)))
+
+    for r in _message_rows(conn, sid):
+        role = str(r["role"] or "")
+        keys = set(r.keys())
+        content = (r["content"] if "content" in keys else None) or ""
+        if role == "user":
+            est["history.user"] += est_tokens(content)
+        elif role == "assistant":
+            est["history.assistant"] += est_tokens(content)
+            for call in _parse_tool_calls(r["tool_calls"] if "tool_calls" in keys else None):
+                est["history.assistant"] += est_tokens(json.dumps(call, ensure_ascii=False))
+        elif role == "tool":
+            name = (r["tool_name"] if "tool_name" in keys else None) or ""
+            payload = f"{name}\n{content}" if name else content
+            est["tool_results"] += est_tokens(payload)
+
+    input_t = int(sess["input_tokens"] or 0)
+    read_t = int(sess["cache_read_tokens"] or 0)
+    write_t = int(sess["cache_write_tokens"] or 0)
+    output_t = int(sess["output_tokens"] or 0)
+    reason_t = int(sess["reasoning_tokens"] or 0)
+    real_prompt = input_t + read_t + write_t
+
+    est_prompt = sum(est.values())
+    scale = (real_prompt / est_prompt) if est_prompt > 0 else 0.0
+    cats: Dict[str, float] = {k: v * scale for k, v in est.items()}
+    cats["output"] = float(output_t)
+    cats["reasoning"] = float(reason_t)
+    assigned = real_prompt + output_t + reason_t
+    residual = assigned - sum(cats.values())
+    cats["unattributed"] = cats.get("unattributed", 0.0) + max(0.0, residual)
+
+    out = {
+        "id": sid,
+        "started_at": sess["started_at"],
+        "model": sess["model"],
+        "categories": {k: int(round(v)) for k, v in sorted(cats.items(), key=lambda kv: -kv[1]) if v >= 0.5},
+        "total": int(round(assigned)),
+        "prompt_tokens": real_prompt,
+        "api_calls": int(sess["api_call_count"] or 0),
+    }
+    _DECOMP_CACHE[sid] = (rev, out)
+    return out
+
+
+def _window_decomposition(conn: sqlite3.Connection, window: str) -> List[Dict[str, Any]]:
+    rows = _session_rows(conn, window, limit=_DECOMPOSE_LIMIT)
+    return [_decompose(conn, r) for r in rows]
+
+
+def _sum_categories(decos: List[Dict[str, Any]]) -> Dict[str, Any]:
     cats: Dict[str, float] = {}
-    children: Dict[str, Dict[str, float]] = {}
-    total = 0.0
-    estimated_tokens = 0.0
-    for r in rows:
-        try:
-            buckets = json.loads(r["buckets_json"] or "{}")
-        except (TypeError, ValueError):
-            buckets = {}
-        weight = float(r["estimated"] or 0)
-        for k, v in buckets.items():
-            fv = float(v or 0)
-            top, child = _split_bucket_key(k)
-            cats[top] = cats.get(top, 0.0) + fv
-            total += fv
-            if child:
-                ch = children.setdefault(top, {})
-                ch[child] = ch.get(child, 0.0) + fv
-            estimated_tokens += fv * weight
-    cats_i = {k: int(round(v)) for k, v in cats.items() if v >= 0.5}
-    children_i = {
-        p: {c: int(round(v)) for c, v in ch.items() if v >= 0.5}
-        for p, ch in children.items()
-    }
+    total = 0
+    for d in decos:
+        for k, v in d["categories"].items():
+            cats[k] = cats.get(k, 0.0) + float(v)
+        total += d["total"]
     return {
-        "categories": dict(sorted(cats_i.items(), key=lambda kv: -kv[1])),
-        "children": {p: dict(sorted(ch.items(), key=lambda kv: -kv[1])) for p, ch in children_i.items()},
-        "total": int(round(total)),
-        "estimated_tokens": int(round(estimated_tokens)),
+        "categories": {k: int(round(v)) for k, v in sorted(cats.items(), key=lambda kv: -kv[1]) if v >= 0.5},
+        "total": total,
     }
 
 
-def _summary_row(conn: sqlite3.Connection, window: str) -> Dict[str, Any]:
-    params: List[Any] = []
-    sql = (
-        "SELECT"
-        f" SUM({_BILLED}) AS billed,"
-        " SUM(CASE WHEN " + _EXACT + " THEN 0 ELSE " + _BILLED + " END) AS est_billed,"
-        " COUNT(*) AS calls,"
-        " COUNT(DISTINCT session_id) AS sessions,"
-        " SUM(COALESCE(actual_input,0)) AS input,"
-        " SUM(COALESCE(actual_cache_read,0)) AS cache_read,"
-        " SUM(COALESCE(actual_cache_write,0)) AS cache_write"
-        " FROM api_calls WHERE 1=1" + _scope_sql(window, params)
-    )
-    r = dict(conn.execute(sql, params).fetchone())
-    billed = int(r["billed"] or 0)
-    est_billed = int(r["est_billed"] or 0)
-    denom = (r["input"] or 0) + (r["cache_read"] or 0) + (r["cache_write"] or 0)
-    return {
-        "total_tokens": billed,
-        "estimated_billed": est_billed,
-        "estimated_share_pct": round(est_billed / billed * 100, 1) if billed else 0.0,
-        "cache_hit_rate": (r["cache_read"] or 0) / denom if denom else None,
-        "prompt_tokens": int(denom),
-        "api_calls": int(r["calls"] or 0),
-        "sessions": int(r["sessions"] or 0),
-    }
+def _cache_rate(conn: sqlite3.Connection, window: str) -> Tuple[Optional[float], int]:
+    since = _since(window)
+    if since is None:
+        sql = (
+            "SELECT SUM(COALESCE(input_tokens,0)) i, SUM(COALESCE(cache_read_tokens,0)) r,"
+            f" SUM(COALESCE(cache_write_tokens,0)) w, COUNT(*) n FROM sessions WHERE {_SESSIONS_WHERE}"
+        )
+        row = conn.execute(sql).fetchone()
+    else:
+        sql = (
+            "SELECT SUM(COALESCE(input_tokens,0)) i, SUM(COALESCE(cache_read_tokens,0)) r,"
+            f" SUM(COALESCE(cache_write_tokens,0)) w, COUNT(*) n FROM sessions WHERE {_SESSIONS_WHERE}"
+            " AND COALESCE(started_at,0) >= ?"
+        )
+        row = conn.execute(sql, (since,)).fetchone()
+    denom = (row["i"] or 0) + (row["r"] or 0) + (row["w"] or 0)
+    rate = (row["r"] or 0) / denom if denom else None
+    return rate, int(row["n"] or 0)
 
 
 # ── deterministic findings ───────────────────────────────────────────────────
@@ -192,140 +259,98 @@ def _pct(x: float) -> str:
     return f"{round(x * 100)}%"
 
 
-def _findings(conn: sqlite3.Connection, window: str) -> List[Dict[str, Any]]:
-    params: List[Any] = []
-    span = _window_span(window) or (time.time() - 7 * _DAY)
-    params.append(span)
-    agg = conn.execute("SELECT COUNT(*) AS calls FROM api_calls WHERE ts >= ?", params).fetchone()
-    calls = int(agg["calls"] or 0)
-    s = _summary_row(conn, window)
-    b = _aggregate_buckets(_bucket_rows(conn, window))
-    cats = b["categories"]
-    total = max(1, b["total"])
-
-    def share(key_prefix: str) -> float:
-        return sum(v for k, v in cats.items() if k == key_prefix or k.startswith(key_prefix)) / total
-
-    out: List[Dict[str, Any]] = []
-
-    rate = s["cache_hit_rate"]
-    if rate is not None and rate < 0.5 and s["api_calls"] >= 10:
-        est = min(40, round((0.5 - rate) * 100))
-        out.append({
-            "id": "cache-hit-low",
-            "title": "Cache hit rate is low — most prompt tokens bill as fresh input",
-            "category": None,
-            "est_savings_pct": est,
-            "risk": "low",
-            "evidence": (
-                f"Cache hit {_pct(rate)} over this window ({s['api_calls']} calls).\n"
-                f"{fmt_int((1 - rate) * (s.get('prompt_tokens') or 0))} prompt tokens were served cold."
-            ),
-            "plan_md": (
-                "1. Keep session starts stable: avoid editing the system prompt, tool list or\n"
-                "   project rules mid-session — every edit invalidates the cached prefix.\n"
-                "2. Prefer one long session over many short ones for related work.\n"
-                "3. Check platform config for anything that injects a per-turn timestamp or\n"
-                "   rotating banner into the prompt and turn it off."
-            ),
-        })
-
-    tr = share("tool_results")
-    if tr > 0.40:
-        est = min(50, round((tr - 0.40) * 100))
-        out.append({
-            "id": "tool-results-heavy",
-            "title": "Tool results dominate your token spend",
-            "category": "tool_results",
-            "est_savings_pct": est,
-            "risk": "medium",
-            "evidence": (
-                f"Tool results are {_pct(tr)} of this window's tokens "
-                f"({fmt_int(cats.get('tool_results', 0))} of {fmt_int(total)}).\n"
-                "Whole-file and whole-page reads are the usual driver."
-            ),
-            "plan_md": (
-                "1. Ask for targeted reads: offsets/limits and search-first queries instead of\n"
-                "   whole files or full pages.\n"
-                "2. Summarise or tail large outputs instead of pasting them back into chat.\n"
-                "3. Move repetitive multi-step shell work into a single script call."
-            ),
-        })
-
-    sch = share("tool_schemas")
-    if sch > 0.08:
-        est = min(30, round((sch - 0.08) * 100))
-        mcp = share("tool_schemas.mcp")
-        out.append({
-            "id": "schemas-heavy",
-            "title": "Tool schemas cost more than they return",
-            "category": "tool_schemas.builtin",
-            "est_savings_pct": est,
-            "risk": "low",
-            "evidence": (
-                f"Tool schemas are {_pct(sch)} of this window's tokens "
-                f"({_pct(mcp)} of it from MCP servers).\n"
-                "Schemas are re-sent with every call until the server set changes."
-            ),
-            "plan_md": (
-                "1. `hermes mcp list` — disable servers you have not used this week.\n"
-                "2. Trim rarely-used tools from plugins that let you select a toolset.\n"
-                "3. Re-check after a session: the schema cost disappears from every call."
-            ),
-        })
-
-    sp = share("system_prompt")
-    if sp > 0.06:
-        est = min(20, round((sp - 0.06) * 100))
-        out.append({
-            "id": "system-prompt-heavy",
-            "title": "System prompt is oversized for what it returns",
-            "category": "system_prompt",
-            "est_savings_pct": est,
-            "risk": "low",
-            "evidence": (
-                f"System prompt blocks are {_pct(sp)} of this window's tokens "
-                f"({fmt_int(cats.get('system_prompt', 0))})."
-            ),
-            "plan_md": (
-                "1. Trim project rules (.hermes.md) that restate what the model already does.\n"
-                "2. Move long reference material into skills that load on demand.\n"
-                "3. Drop prompt blocks you never saw influence an answer."
-            ),
-        })
-
-    top = conn.execute(
-        "SELECT session_id, COUNT(*) c FROM api_calls WHERE ts >= ? GROUP BY session_id ORDER BY c DESC LIMIT 1",
-        params,
-    ).fetchone()
-    if top and int(top["c"]) > 150:
-        c = int(top["c"])
-        est = min(40, round((c - 150) / c * 100 * 0.5))
-        out.append({
-            "id": "runaway-sessions",
-            "title": "One session ran very long — late turns are the most expensive",
-            "category": "history.assistant",
-            "est_savings_pct": est,
-            "risk": "medium",
-            "evidence": (
-                f"Session …{top['session_id'][-12:]} made {fmt_int(c)} calls in this window.\n"
-                "Every call re-reads the whole history, so cost per turn grows all session."
-            ),
-            "plan_md": (
-                "1. Split long-running work: start a fresh session per subtask.\n"
-                "2. `/new` (or a topic switch) after a big milestone — history restarts at zero.\n"
-                "3. Keep exploratory detours out of the main working session."
-            ),
-        })
-
-    out.sort(key=lambda f: -f["est_savings_pct"])
-    return out
-
-
 def fmt_int(n: Any) -> str:
     if isinstance(n, float):
         n = int(round(n))
     return f"{int(n or 0):,}"
+
+
+def _findings(conn: sqlite3.Connection, window: str) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    rate, calls = _cache_rate(conn, window)
+    if rate is not None and rate < 0.5 and calls >= 10:
+        out.append({
+            "id": "cache-hit-low",
+            "title": "Cache hit rate is low — most prompt tokens are served cold",
+            "category": None,
+            "est_savings_pct": min(40, round((0.5 - rate) * 100)),
+            "risk": "low",
+            "evidence": f"Cache hit {_pct(rate)} over this window ({fmt_int(calls)} calls).",
+            "plan_md": (
+                "1. Keep session starts stable: avoid editing the system prompt, tool list or\n"
+                "   project rules mid-session — every edit invalidates the cached prefix.\n"
+                "2. Prefer one long session over many short ones for related work."
+            ),
+        })
+
+    sessions = _session_rows(conn, window)
+    longest = max(
+        sessions,
+        key=lambda s: (s["input_tokens"] or 0) + (s["cache_read_tokens"] or 0),
+        default=None,
+    )
+    if longest is not None:
+        prompt = (longest["input_tokens"] or 0) + (longest["cache_read_tokens"] or 0)
+        if prompt > _LONG_SESSION_PROMPT:
+            est = min(40, round((prompt - _LONG_SESSION_PROMPT) / prompt * 100 * 0.5))
+            title = (longest["title"] if "title" in longest.keys() else None) or "untitled"
+            out.append({
+                "id": "runaway-sessions",
+                "title": "One session processed a very large prompt — late turns are the most expensive",
+                "category": "history.assistant",
+                "est_savings_pct": est,
+                "risk": "medium",
+                "evidence": (
+                    f"Session {str(title)[:48]!r} processed {fmt_int(prompt)} prompt tokens.\n"
+                    "Every turn re-reads the whole history, so cost per turn grows all session."
+                ),
+                "plan_md": (
+                    "1. Split long-running work: start a fresh session per subtask.\n"
+                    "2. `/new` (or a topic switch) after a big milestone — history restarts at zero."
+                ),
+            })
+
+    latest = _session_rows(conn, "session")
+    if latest:
+        dec = _decompose(conn, latest[0])
+        cats = dec["categories"]
+        total = max(1, dec["total"])
+        tr_share = cats.get("tool_results", 0) / total
+        if tr_share > 0.40:
+            out.append({
+                "id": "tool-results-heavy",
+                "title": "Tool results dominate your context",
+                "category": "tool_results",
+                "est_savings_pct": min(50, round((tr_share - 0.40) * 100)),
+                "risk": "medium",
+                "evidence": (
+                    f"Tool results are {_pct(tr_share)} of the latest session's tokens "
+                    f"({fmt_int(cats.get('tool_results', 0))} of {fmt_int(total)}).\n"
+                    "Whole-file and whole-page reads are the usual driver."
+                ),
+                "plan_md": (
+                    "1. Ask for targeted reads: offsets/limits and search-first queries instead of\n"
+                    "   whole files or full pages.\n"
+                    "2. Summarise or tail large outputs instead of pasting them back into chat."
+                ),
+            })
+        sp_share = cats.get("system_prompt", 0) / total
+        if sp_share > 0.06:
+            out.append({
+                "id": "system-prompt-heavy",
+                "title": "System prompt is oversized for what it returns",
+                "category": "system_prompt",
+                "est_savings_pct": min(20, round((sp_share - 0.06) * 100)),
+                "risk": "low",
+                "evidence": f"System prompt blocks are {_pct(sp_share)} of the latest session's tokens.",
+                "plan_md": (
+                    "1. Trim project rules (.hermes.md) that restate what the model already does.\n"
+                    "2. Move long reference material into skills that load on demand."
+                ),
+            })
+
+    out.sort(key=lambda f: -f["est_savings_pct"])
+    return out
 
 
 # ── endpoints ────────────────────────────────────────────────────────────────
@@ -334,14 +359,15 @@ def fmt_int(n: Any) -> str:
 def health() -> Dict[str, Any]:
     conn = _connect()
     try:
-        row = conn.execute("SELECT MAX(ts) AS newest, COUNT(*) AS n FROM api_calls").fetchone()
+        row = conn.execute(
+            f"SELECT COUNT(*) AS n, MAX(COALESCE(last_activity_at, started_at)) AS newest"
+            f" FROM sessions WHERE {_SESSIONS_WHERE}"
+        ).fetchone()
         newest = row["newest"]
-        n = int(row["n"] or 0)
-        stale = bool(n) and (time.time() - float(newest)) > _RECORDER_STALE_S
         return {
-            "recorder_warning": stale,
-            "recorder_detail": "no recorded calls in over 2 hours" if stale else None,
-            "calls_recorded": n,
+            "sessions": int(row["n"] or 0),
+            "newest_activity": newest,
+            "stale": bool(newest) and (time.time() - float(newest)) > 48 * 3_600,
         }
     finally:
         conn.close()
@@ -349,29 +375,33 @@ def health() -> Dict[str, Any]:
 
 @router.get("/meta")
 def meta() -> Dict[str, Any]:
-    conn = _connect()
-    try:
-        row = conn.execute(
-            "SELECT analyzer_version, rules_version FROM session_rollups ORDER BY analyzed_at DESC LIMIT 1"
-        ).fetchone()
-        return {
-            "overhead_tokens_week": None,
-            "analyzer_version": int(row["analyzer_version"]) if row and row["analyzer_version"] is not None else None,
-            "rules_version": int(row["rules_version"]) if row and row["rules_version"] is not None else None,
-        }
-    finally:
-        conn.close()
+    return {"overhead_tokens_week": None, "analyzer_version": None, "rules_version": None}
 
 
 @router.get("/summary")
 def summary(window: str = Query("7d")) -> Dict[str, Any]:
     conn = _connect()
     try:
-        s = _summary_row(conn, window)
-        has_any = conn.execute("SELECT COUNT(*) AS n FROM api_calls").fetchone()["n"]
-        s["has_any_data"] = bool(has_any)
-        s["precision"] = "exact" if s["estimated_share_pct"] <= 0 else "estimated"
-        return s
+        rows = _session_rows(conn, window)
+        totals = {
+            "input": sum(int(r["input_tokens"] or 0) for r in rows),
+            "output": sum(int(r["output_tokens"] or 0) for r in rows),
+            "cache_read": sum(int(r["cache_read_tokens"] or 0) for r in rows),
+            "cache_write": sum(int(r["cache_write_tokens"] or 0) for r in rows),
+            "reasoning": sum(int(r["reasoning_tokens"] or 0) for r in rows),
+        }
+        total = sum(totals.values())
+        denom = totals["input"] + totals["cache_read"] + totals["cache_write"]
+        has_any = conn.execute(f"SELECT COUNT(*) AS n FROM sessions WHERE {_SESSIONS_WHERE}").fetchone()["n"]
+        return {
+            "window": window,
+            "total_tokens": total,
+            "prompt_tokens": denom,
+            "cache_hit_rate": (totals["cache_read"] / denom) if denom else None,
+            "api_calls": sum(int(r["api_call_count"] or 0) for r in rows),
+            "sessions": len(rows),
+            "has_any_data": bool(has_any),
+        }
     finally:
         conn.close()
 
@@ -380,80 +410,68 @@ def summary(window: str = Query("7d")) -> Dict[str, Any]:
 def categories(window: str = Query("7d")) -> Dict[str, Any]:
     conn = _connect()
     try:
-        agg = _aggregate_buckets(_bucket_rows(conn, window))
-        total = max(1, agg["total"])
-        est_share = agg["estimated_tokens"] / total
+        decos = _window_decomposition(conn, window)
+        agg = _sum_categories(decos)
         return {
             "window": window,
             "categories": agg["categories"],
-            "children": agg["children"],
-            "total": agg["total"],
-            "estimated_share_pct": round(est_share * 100, 1),
-            "unattributed_share_pct": 0.0,
+            "children": {},
+            "total": agg["total"] or 1,
+            "decomposed_sessions": len(decos),
         }
     finally:
         conn.close()
 
 
 @router.get("/timeseries")
-def timeseries(window: str = Query("7d")) -> Dict[str, Any]:
+def timeseries(window: str = Query("24h")) -> Dict[str, Any]:
     conn = _connect()
     try:
-        span = _window_span(window)
-        if window == "session":
-            span = time.time() - _DAY
-        params: List[Any] = [span if span is not None else time.time() - 7 * _DAY]
-        rows = list(conn.execute(
-            "SELECT ts, session_id, buckets_json,"
-            " CASE WHEN " + _EXACT + " THEN 0 ELSE 1 END AS estimated"
-            " FROM api_calls WHERE ts >= ? ORDER BY ts",
-            params,
-        ))
+        per_session = window == "24h"
+        decos: Dict[str, Dict[str, Any]] = {}
+        if per_session:
+            for r in _session_rows(conn, "24h", limit=40):
+                decos[r["id"]] = _decompose(conn, r)
+                decos[r["id"]]["_order"] = float(r["started_at"] or 0)
+        else:
+            since = _since(window) or (time.time() - 7 * _DAY)
+            rows = list(conn.execute(
+                f"SELECT * FROM sessions WHERE {_SESSIONS_WHERE} AND COALESCE(started_at,0) >= ?"
+                " ORDER BY started_at ASC", (since,)))
+            day_sessions: Dict[str, List[sqlite3.Row]] = {}
+            for r in rows:
+                day = time.strftime("%Y-%m-%d", time.localtime(float(r["started_at"] or 0)))
+                day_sessions.setdefault(day, []).append(r)
+            for day, srows in day_sessions.items():
+                agg = _sum_categories([_decompose(conn, r) for r in srows])
+                agg["_order"] = time.mktime(time.strptime(day, "%Y-%m-%d"))
+                decos[day] = agg
 
-        use_sessions = window == "24h"
-        groups: "dict[Any, dict]" = {}
-        for r in rows:
-            if use_sessions:
-                key = r["session_id"]
-            else:
-                key = time.strftime("%Y-%m-%d", time.localtime(float(r["ts"])))
-            g = groups.setdefault(key, {"segments": {}, "estimated": 0, "order": float(r["ts"])})
-            try:
-                buckets = json.loads(r["buckets_json"] or "{}")
-            except (TypeError, ValueError):
-                buckets = {}
-            for k, v in buckets.items():
-                top, _child = _split_bucket_key(k)
-                g["segments"][top] = g["segments"].get(top, 0.0) + float(v or 0)
-            g["estimated"] = max(g["estimated"], int(r["estimated"] or 0))
-
-        keys = sorted(groups, key=lambda k: groups[k]["order"])
         totals_by_cat: Dict[str, float] = {}
-        for k in keys:
-            for c, v in groups[k]["segments"].items():
-                totals_by_cat[c] = totals_by_cat.get(c, 0.0) + v
-        top_cats = [c for c, _ in sorted(totals_by_cat.items(), key=lambda kv: -kv[1])[:5]]
-        stack = top_cats + (["other"] if len(totals_by_cat) > 5 else [])
+        for d in decos.values():
+            for k, v in d["categories"].items():
+                totals_by_cat[k] = totals_by_cat.get(k, 0.0) + float(v)
+        top = [c for c, _ in sorted(totals_by_cat.items(), key=lambda kv: -kv[1])[:5]]
+        stack = top + (["other"] if len(totals_by_cat) > 5 else [])
 
         bars = []
-        for k in keys:
-            g = groups[k]
+        for key in sorted(decos, key=lambda k: decos[k]["_order"]):
+            cats = decos[key]["categories"]
             segs: Dict[str, int] = {}
             other = 0.0
-            for c, v in g["segments"].items():
-                if c in top_cats:
-                    segs[c] = int(round(v))
+            for k, v in cats.items():
+                if k in top:
+                    segs[k] = int(v)
                 else:
                     other += v
             if other >= 0.5 and "other" in stack:
                 segs["other"] = int(round(other))
             bars.append({
-                "label": str(k),
+                "label": str(key),
                 "segments": {c: segs[c] for c in stack if c in segs},
-                "estimated": bool(g["estimated"]),
+                "estimated": False,
             })
-        return {"window": "24h" if use_sessions else (window if window in ("24h", "7d") else "7d"),
-                "bars": bars, "stack_categories": stack}
+        return {"window": "24h" if per_session else "7d", "bars": bars, "stack_categories": stack}
     finally:
         conn.close()
 
@@ -462,24 +480,18 @@ def timeseries(window: str = Query("7d")) -> Dict[str, Any]:
 def by_model(window: str = Query("7d")) -> Dict[str, Any]:
     conn = _connect()
     try:
-        params: List[Any] = []
-        sql = (
-            "SELECT model,"
-            f" SUM(COALESCE(actual_input,0)) AS input,"
-            " SUM(COALESCE(actual_output,0)) AS output,"
-            " COUNT(*) AS calls,"
-            " SUM(CASE WHEN " + _EXACT + " THEN 0 ELSE 1 END) AS est_calls"
-            " FROM api_calls WHERE 1=1" + _scope_sql(window, params) +
-            " GROUP BY model ORDER BY input DESC"
-        )
-        rows = list(conn.execute(sql, params))
+        days = {"24h": 1, "30d": 30}.get(window, 7)
+        since = time.time() - days * _DAY
+        rows = list(conn.execute(
+            "SELECT model, SUM(api_call_count) AS calls, SUM(input_tokens) AS input,"
+            " SUM(output_tokens) AS output FROM session_model_usage"
+            " WHERE COALESCE(last_seen,0) >= ? GROUP BY model ORDER BY input DESC", (since,)))
         return {
             "models": [
                 {"model": r["model"], "input": int(r["input"] or 0),
                  "output": int(r["output"] or 0), "calls": int(r["calls"] or 0)}
                 for r in rows
             ],
-            "estimated": any(int(r["est_calls"] or 0) > 0 for r in rows),
         }
     finally:
         conn.close()
@@ -489,42 +501,39 @@ def by_model(window: str = Query("7d")) -> Dict[str, Any]:
 def session_detail(session_id: str) -> Dict[str, Any]:
     conn = _connect()
     try:
-        row = conn.execute(
-            "SELECT * FROM session_rollups WHERE session_id = ?", (session_id,)
+        sess = conn.execute(
+            "SELECT * FROM sessions WHERE id = ? OR chat_id = ? ORDER BY started_at DESC LIMIT 1",
+            (session_id, session_id),
         ).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="no rollup recorded for this session")
-        totals = json.loads(row["totals_json"] or "{}")
-        buckets = json.loads(row["buckets_json"] or "{}")
-        cats: Dict[str, float] = {}
-        children: Dict[str, Dict[str, float]] = {}
-        for k, v in buckets.items():
-            top, child = _split_bucket_key(k)
-            cats[top] = cats.get(top, 0.0) + float(v or 0)
-            if child:
-                ch = children.setdefault(top, {})
-                ch[child] = ch.get(child, 0.0) + float(v or 0)
+        if sess is None:
+            raise HTTPException(status_code=404, detail="no session with this id")
+        dec = _decompose(conn, sess)
+        models = list(conn.execute(
+            "SELECT model, api_call_count AS calls, input_tokens AS input, output_tokens AS output"
+            " FROM session_model_usage WHERE session_id = ? ORDER BY input DESC", (sess["id"],)))
         return {
-            "session_id": row["session_id"],
-            "started_ts": row["started_ts"],
-            "ended_ts": row["ended_ts"],
-            "api_calls": int(row["api_calls"] or 0),
-            "turns": int(row["turns"] or 0),
-            "precision": row["precision"],
-            "provenance": row["provenance"],
+            "session_id": sess["id"],
+            "title": sess["title"] if "title" in sess.keys() else None,
+            "started_ts": sess["started_at"],
+            "ended_ts": sess["ended_at"],
+            "api_calls": int(sess["api_call_count"] or 0),
+            "turns": int(sess["message_count"] or 0),
+            "precision": "usage",
             "totals": {
-                "input": int(totals.get("input", 0)),
-                "output": int(totals.get("output", 0)),
-                "cache_read": int(totals.get("cache_read", 0)),
-                "cache_write": int(totals.get("cache_write", 0)),
-                "reasoning": int(totals.get("reasoning", 0)),
-                "billed": int(totals.get("billed", 0)),
+                "input": int(sess["input_tokens"] or 0),
+                "output": int(sess["output_tokens"] or 0),
+                "cache_read": int(sess["cache_read_tokens"] or 0),
+                "cache_write": int(sess["cache_write_tokens"] or 0),
+                "reasoning": int(sess["reasoning_tokens"] or 0),
+                "billed": int(dec["total"]),
             },
-            "categories": {k: int(round(v)) for k, v in sorted(cats.items(), key=lambda kv: -kv[1])},
-            "children": {
-                p: {c: int(round(v)) for c, v in sorted(ch.items(), key=lambda kv: -kv[1])}
-                for p, ch in children.items()
-            },
+            "categories": dec["categories"],
+            "children": {},
+            "models": [
+                {"model": m["model"], "calls": int(m["calls"] or 0),
+                 "input": int(m["input"] or 0), "output": int(m["output"] or 0)}
+                for m in models
+            ],
         }
     finally:
         conn.close()
@@ -534,7 +543,8 @@ def session_detail(session_id: str) -> Dict[str, Any]:
 def suggestions(window: str = Query("7d")) -> Dict[str, Any]:
     conn = _connect()
     try:
-        observed = int(conn.execute("SELECT COUNT(DISTINCT session_id) AS n FROM api_calls").fetchone()["n"] or 0)
+        observed = int(conn.execute(
+            f"SELECT COUNT(*) AS n FROM sessions WHERE {_SESSIONS_WHERE}").fetchone()["n"] or 0)
         detector_open = observed >= 3
         findings = _findings(conn, window) if detector_open else []
         return {

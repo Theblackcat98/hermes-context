@@ -1,9 +1,9 @@
 {
   "name": "token-lens",
   "label": "Token Lens",
-  "description": "Where your tokens go, calibrated to billed totals — with deterministic findings to cut waste.",
+  "description": "Where your tokens go — context and cache analytics over Hermes' own session data, with deterministic findings.",
   "icon": "graph",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "tab": { "path": "/token-lens", "hidden": true },
   "api": "plugin_api.py"
 }

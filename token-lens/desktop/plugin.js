@@ -40,9 +40,6 @@ const S = {
   tabTitle: 'Token Lens',
   wasteMapHeading: 'Where tokens go',
   byModelHeading: 'By model',
-  calibBadge: 'calibrated',
-  estBadge: '~estimated',
-  exactBadge: 'exact',
   emptyWindow: 'No recorded calls in this window yet',
   firstRunTitle: 'No data recorded yet.',
   firstRunBody: 'Run a Hermes session — the recorder picks it up automatically.',
@@ -53,11 +50,8 @@ const S = {
   copyPlan: 'Copy plan',
   dailyHeading: 'Daily tokens by category',
   perSessionHeading: 'Tokens by session',
-  hatchedLegend: 'hatched = estimated',
   errorRetry: "Couldn't load · Retry",
-  suggUnavailable: "Couldn't load suggestions",
-  dbNewer:
-    'Token Lens database schema not recognised — upgrade or reinstall the plugin.'
+  suggUnavailable: "Couldn't load suggestions"
 }
 
 // ── number formatting (hermes-context style) ──────────────────────────────
@@ -76,8 +70,6 @@ function fmtPct(frac) {
   if (p > 0 && p < 1) return '<1%'
   return Math.round(p) + '%'
 }
-const is409 = e => Boolean(e) && (e.status === 409 || /(^|\D)409(\D|$)/.test(String(e.message || e)))
-
 // ── D14 fixed palette slots (assignment pinned; unattributed always gray) ─
 const CAT = {
   'history.user': { hue: 'hsl(215 60% 58%)', label: 'History (user)', icon: 'bubble' },
@@ -625,20 +617,6 @@ function ErrorRetry({ onRetry }) {
   return h('button', { type: 'button', className: 'tl-btn', onClick: onRetry }, S.errorRetry)
 }
 
-function PrecisionTag({ precision, estimatedSharePct }) {
-  const exact = precision === 'exact'
-  return h(
-    'span',
-    {
-      className: 'tl-tag ' + (exact ? 'exact' : 'est'),
-      title: exact
-        ? 'matches Analytics → Usage'
-        : (estimatedSharePct || 0) + '% of tokens in this window are estimated (no provider usage)'
-    },
-    exact ? S.exactBadge : S.estBadge
-  )
-}
-
 function riskTag(risk) {
   return h('span', { className: 'tl-tag risk-' + (risk || 'medium') }, (risk || 'medium') + ' risk')
 }
@@ -808,7 +786,7 @@ function StackedBars({ data, heading, onBarClick }) {
   const summary = bars
     .map(b => {
       const t = Object.values(b.segments).reduce((a, v) => a + v, 0)
-      return `${b.label}: ${fmtTok(t)}${b.estimated ? ' (estimated)' : ''}`
+      return `${b.label}: ${fmtTok(t)}`
     })
     .join('; ')
 
@@ -833,12 +811,12 @@ function StackedBars({ data, heading, onBarClick }) {
             {
               key: i,
               type: 'button',
-              className: 'tl-bar' + (b.estimated ? ' est' : ''),
+              className: 'tl-bar',
               style: { height: Math.max(2, (total / max) * 64) + 'px', opacity: isPeak ? 1 : 0.82 },
               onClick: onBarClick ? () => onBarClick(b) : undefined,
               disabled: !onBarClick,
-              title: `${b.label}: ${fmtTok(total)} tokens${b.estimated ? ' (estimated)' : ''}${onBarClick ? ' — click for per-call breakdown' : ''}`,
-              'aria-label': b.label + ': ' + fmtTok(total) + ' tokens' + (b.estimated ? ' (estimated)' : '')
+              title: `${b.label}: ${fmtTok(total)} tokens${onBarClick ? ' — click for per-session breakdown' : ''}`,
+              'aria-label': b.label + ': ' + fmtTok(total) + ' tokens'
             },
             (data.stack_categories || []).map(cat => {
               const v = b.segments[cat] || 0
@@ -860,7 +838,7 @@ function StackedBars({ data, heading, onBarClick }) {
         h('span', { className: 'r' }, bars.length ? String(bars[bars.length - 1].label).slice(-8) : '')
       )
     ),
-    h('div', { className: 'tl-foot' }, h('span', null, S.hatchedLegend))
+    h('div', { className: 'tl-foot' })
   )
 }
 
@@ -925,13 +903,8 @@ function Drilldown({ sessionId, onClose }) {
         st.isLoading
           ? h('span', { className: 'tl-muted', style: { fontSize: 11 } }, 'loading…')
           : d
-            ? h(
-                'span',
-                { className: 'tl-muted tl-num', style: { fontSize: 11 } },
-                `${fmtTok((d.totals && d.totals.billed) || 0)} tokens · ${fmtInt(d.api_calls)} calls`,
-                ' ',
-                h('span', { className: 'tl-tag ' + (d.precision === 'exact' ? 'exact' : 'est') }, d.precision || '')
-              )
+            ? h('span', { className: 'tl-muted tl-num', style: { fontSize: 11 } },
+                `${fmtTok((d.totals && d.totals.billed) || 0)} tokens · ${fmtInt(d.api_calls)} calls`)
             : null,
         h('span', { style: { flex: 1 } }),
         h(
@@ -1044,10 +1017,6 @@ function TokenLensBody() {
 
   const reloadSugg = () => qc.invalidateQueries({ queryKey: ['token-lens', 'suggestions'] })
 
-  if (is409(summarySt.error)) {
-    return h('div', { className: 'tl-root' }, h('div', { className: 'tl-status danger', role: 'alert' }, h('div', { className: 'd' }, S.dbNewer)))
-  }
-
   const health = healthSt.data || {}
   const summary = summarySt.data
   const firstRun = summary && !summary.has_any_data
@@ -1128,10 +1097,9 @@ function TokenLensBody() {
         'div',
         {
           className: 'tl-head-l',
-          title: `${fmtInt(summary.total_tokens)} billed tokens · ${fmtInt(summary.api_calls)} API calls · ${fmtInt(summary.sessions)} sessions · cache hit ${cachePct != null ? cachePct.toFixed(2) : '—'}%`
+          title: `${fmtInt(summary.total_tokens)} tokens · ${fmtInt(summary.api_calls)} calls · ${fmtInt(summary.sessions)} sessions · cache hit ${cachePct != null ? cachePct.toFixed(2) : '—'}%`
         },
         h('span', { className: 'tl-hero tl-num' }, fmtTok(summary.total_tokens) + ' tokens'),
-        h(PrecisionTag, { precision: summary.precision, estimatedSharePct: summary.estimated_share_pct }),
         h('span', { className: 'tl-dot' }),
         cachePct != null
           ? [
@@ -1220,7 +1188,7 @@ function TokenLensBody() {
           h(
             'div',
             null,
-            h('div', { className: 'tl-sec-h' }, h('span', { className: 'tl-sec-t' }, S.wasteMapHeading, ' ', h('span', { className: 'tl-tag exact' }, S.calibBadge))),
+            h('div', { className: 'tl-sec-h' }, h('span', { className: 'tl-sec-t' }, S.wasteMapHeading)),
             catSt.isLoading
               ? h(Skeleton, { hgt: 96 })
               : catSt.isError
@@ -1288,8 +1256,7 @@ function TokenLensBody() {
               h(
                 'span',
                 { className: 'tl-sec-t' },
-                S.byModelHeading,
-                modelsSt.data && modelsSt.data.estimated ? [' ', h('span', { key: 'b', className: 'tl-tag est' }, S.estBadge)] : null
+                S.byModelHeading
               )
             ),
             modelsSt.isLoading

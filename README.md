@@ -6,17 +6,16 @@ treemap, growth-over-time strip, and a two-group ledger (Session vs Setup & rule
 drilldown and a raw-context viewer.
 
 > **Also in this repo:** `token-lens/` — the Token Lens Webapp/Desktop page in the same
-> OpenCode Context design language, plus an **original read-only backend** for it
-> (`backend/dashboard/plugin_api.py`): windowed summaries, the calibrated category
-> decomposition, stacked time series, per-model totals, per-session drilldowns and
-> deterministic reduction findings computed straight from the recorder's `token_lens.db`
-> (billed = input + output + cache_read + cache_write; a call is *exact* when the recorder
-> calibrated its estimates against provider usage). No LLM: the AI-evaluated suggestion
-> engine, the suggestion lifecycle (mark-done / dismiss / acted-on measuring / refresh
-> runs) and the transcript backfill are upstream features and are deliberately not
-> included. Recording still comes from the upstream recorder hooks — install `token-lens`
-> from the Hermes plugin catalog (or your fork) first, then let `./install.sh` overlay
-> this repo's UI + backend on top of it.
+> OpenCode Context design language, with its own **read-only analytics backend over
+> Hermes' state.db** (v0.3): windowed usage summaries, a per-session category
+> decomposition, stacked time series, per-model totals, session drilldowns and
+> deterministic reduction findings. Every figure is provider-reported usage Hermes
+> already persists (`sessions` + `session_model_usage`); the prompt-side categories are
+> text estimates scaled to each session's real prompt tokens, with the residue in
+> `unattributed`. No recorder, no hooks, no LLM, no billing pipeline — token-lens
+> follows the same database the Context plugin reads. The Context backend additionally
+> serves `/usage/summary` and `/usage/by-model` (cross-session usage + cache-rate
+> trends) for any other consumer.
 
 
 Nothing here calls a model provider. The backend is a read-only pass over the active profile's

@@ -801,3 +801,104 @@ def export(sid: str, profile: Optional[str] = None) -> Dict[str, Any]:
         return build_snapshot(conn, sid, profile)
     finally:
         conn.close()
+
+
+# ── usage history (provider-reported figures Hermes itself stores) ───────────
+# No recorder plugin involved: sessions / session_model_usage carry the real
+# per-call aggregates, so cross-session token and cache-rate analytics can be
+# served read-only from the same database.
+
+_USAGE_SESSION_WHERE = "COALESCE(api_call_count,0) > 0 AND COALESCE(hidden,0) = 0"
+_USAGE_WINDOWS = {"24h": 1, "7d": 7, "30d": 30, "90d": 90}
+
+
+def _usage_days(window: str) -> int:
+    return _USAGE_WINDOWS.get(window, 30)
+
+
+def _usage_row(r: sqlite3.Row) -> Dict[str, Any]:
+    input_t = int(r["input_tokens"] or 0)
+    read_t = int(r["cache_read_tokens"] or 0)
+    write_t = int(r["cache_write_tokens"] or 0)
+    denom = input_t + read_t + write_t
+    title = (r["title"] if "title" in r.keys() else None) or "(untitled)"
+    return {
+        "id": r["id"],
+        "title": title,
+        "source": r["source"],
+        "model": r["model"],
+        "started_at": r["started_at"],
+        "ended_at": r["ended_at"],
+        "api_calls": int(r["api_call_count"] or 0),
+        "messages": int(r["message_count"] or 0),
+        "input": input_t,
+        "output": int(r["output_tokens"] or 0),
+        "cache_read": read_t,
+        "cache_write": write_t,
+        "reasoning": int(r["reasoning_tokens"] or 0),
+        "cache_rate": (read_t / denom) if denom else None,
+    }
+
+
+def _usage_agg(items: List[Dict[str, Any]]) -> Dict[str, Any]:
+    input_t = sum(i["input"] for i in items)
+    read_t = sum(i["cache_read"] for i in items)
+    write_t = sum(i["cache_write"] for i in items)
+    denom = input_t + read_t + write_t
+    return {
+        "tokens": sum(i["input"] + i["output"] + i["cache_read"] + i["cache_write"] + i["reasoning"] for i in items),
+        "prompt_tokens": denom,
+        "cache_read": read_t,
+        "cache_write": write_t,
+        "output": sum(i["output"] for i in items),
+        "reasoning": sum(i["reasoning"] for i in items),
+        "api_calls": sum(i["api_calls"] for i in items),
+        "sessions": len(items),
+        "cache_rate": (read_t / denom) if denom else None,
+    }
+
+
+@router.get("/usage/summary")
+def usage_summary(profile: Optional[str] = None, window: str = Query("30d")) -> Dict[str, Any]:
+    since = time.time() - _usage_days(window) * 86400
+    conn = _connect(profile)
+    try:
+        rows = list(conn.execute(
+            f"SELECT * FROM sessions WHERE {_USAGE_SESSION_WHERE} AND COALESCE(started_at,0) >= ?"
+            " ORDER BY started_at DESC", (since,)))
+        sess = [_usage_row(r) for r in rows]
+        days_map: Dict[str, List[Dict[str, Any]]] = {}
+        for s in sess:
+            day = time.strftime("%Y-%m-%d", time.localtime(s["started_at"] or 0))
+            days_map.setdefault(day, []).append(s)
+        daily = [{"label": d, **_usage_agg(items)} for d, items in sorted(days_map.items())]
+        return {"window": window, "totals": _usage_agg(sess), "daily": daily, "sessions": sess}
+    finally:
+        conn.close()
+
+
+@router.get("/usage/by-model")
+def usage_by_model(profile: Optional[str] = None, window: str = Query("30d")) -> Dict[str, Any]:
+    since = time.time() - _usage_days(window) * 86400
+    conn = _connect(profile)
+    try:
+        rows = list(conn.execute(
+            "SELECT model, SUM(api_call_count) AS calls, SUM(input_tokens) AS input,"
+            " SUM(output_tokens) AS output, SUM(cache_read_tokens) AS read_t,"
+            " SUM(cache_write_tokens) AS write_t, SUM(reasoning_tokens) AS reasoning"
+            " FROM session_model_usage WHERE COALESCE(last_seen,0) >= ?"
+            " GROUP BY model ORDER BY input DESC", (since,)))
+        models = []
+        for r in rows:
+            read_t = int(r["read_t"] or 0)
+            write_t = int(r["write_t"] or 0)
+            input_t = int(r["input"] or 0)
+            denom = input_t + read_t + write_t
+            models.append({
+                "model": r["model"], "calls": int(r["calls"] or 0), "input": input_t,
+                "output": int(r["output"] or 0), "reasoning": int(r["reasoning"] or 0),
+                "cache_rate": (read_t / denom) if denom else None,
+            })
+        return {"window": window, "models": models}
+    finally:
+        conn.close()
