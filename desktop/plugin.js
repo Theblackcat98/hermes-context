@@ -14,9 +14,29 @@
  *   3. Map      — squarified treemap of buckets ("Context used")
  *   4. Strip    — "Added over time" with Added / Total / Cache modes
  *   5. Ledger   — Session vs Setup & rules, inline drilldown rows
- *   6. Raw modal— every injected block and message verbatim
+ *   6. Raw modal— wire-order tape + grouped rail + verbatim viewer
+ *
+ * Interactions ported from the opencode sources (tab_shared.js, tab_charts.js,
+ * tab_ledger.js, raw_modal.js, raw_modal_views.js):
+ *   - explicit hover state machine with a 115 ms leave-grace (60 ms in the raw
+ *     modal) so sweeping across tiles/bins/rows never flickers
+ *   - two-tier dimming: hover-dim (tiles .62 · rows .70 · rail .36) vs
+ *     selection-dim (tiles .42 · rows .54 · rail .28)
+ *   - hover fill transitions .18 s (rows/tiles), .14 s (drilldown), .12 s
+ *     (buttons), instant in the raw rail; press (`surface-press`) feedback
+ *   - focused rail segments/bars flip to the inverse ink instead of only
+ *     brightening; treemap borders 1px pinned / .55 focused / .24 rest
+ *   - header cache button toggles the chart's Cache mode (tap again → Added),
+ *     breakdown rides the tooltip; Raw button dims while the modal loads
+ *   - ledger drilldown: chevron reveals on hover, "Show N more" / "Largest X
+ *     of Y" as full-width hover rows; Unattributed row expands a note
+ *   - raw modal: proportional wire-order tape with slot dividers, hover growth
+ *     (6→10→12 px) + readout line, prev/next stepping with filter auto-reset,
+ *     scroll-into-view of the picked row, group headers with counts+tokens
+ *   - dialog entrance fade/scale, dot-matrix plot backdrop, tile sheen,
+ *     hatched unattributed surfaces; honors prefers-reduced-motion
  */
-import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
+import { createElement as h, useEffect, useMemo, useRef, useState, useCallback } from 'react'
 import {
   PALETTE_AREA,
   ROUTES_AREA,
@@ -100,6 +120,7 @@ function Icon({ name, size = 13, color, opacity = 1 }) {
     download: ['M12 4v11', 'M8 11l4 4 4-4', 'M4 20h16'],
     x: ['M6 6l12 12', 'M18 6L6 18'],
     chev: ['M9 6l6 6-6 6'],
+    chevl: ['M15 6l-6 6 6 6'],
     copy: ['M8 8h11v11H8z', 'M5 16V5h11']
   }
   const d = paths[name] || paths.dots
@@ -120,6 +141,51 @@ function Icon({ name, size = 13, color, opacity = 1 }) {
   )
 }
 
+// ── hover state machine (opencode tab_shared.js) ──────────────────────────
+// `idle → active(id) → leaving(id)` with a leave-grace timer: sweeping from A
+// to B across the 1px moats never drops focus, duplicate enter/leave pairs
+// don't churn state, and re-entering a leaving id cancels the expire.
+const HOVER_LEAVE_MS = 115
+const RAW_HOVER_LEAVE_MS = 60
+function useGraceHover(delay = HOVER_LEAVE_MS) {
+  const [hov, setHov] = useState(null)
+  const tRef = useRef(null)
+  const enter = useCallback(
+    id => {
+      if (tRef.current) {
+        clearTimeout(tRef.current)
+        tRef.current = null
+      }
+      setHov(cur => (cur === id ? cur : id))
+    },
+    []
+  )
+  const leave = useCallback(
+    id => {
+      if (tRef.current) clearTimeout(tRef.current)
+      tRef.current = setTimeout(() => {
+        tRef.current = null
+        setHov(cur => (cur === id ? null : cur))
+      }, delay)
+    },
+    [delay]
+  )
+  const reset = useCallback(() => {
+    if (tRef.current) {
+      clearTimeout(tRef.current)
+      tRef.current = null
+    }
+    setHov(null)
+  }, [])
+  useEffect(
+    () => () => {
+      if (tRef.current) clearTimeout(tRef.current)
+    },
+    []
+  )
+  return [hov, enter, leave, reset]
+}
+
 // ── styles ────────────────────────────────────────────────────────────────
 const CSS = `
 .hc-scroll{height:100%;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch;}
@@ -132,6 +198,9 @@ const CSS = `
   --hc-line2:var(--ui-stroke-secondary,#3a3a42);
   --hc-card:var(--ui-bg-secondary,var(--ui-bg-tertiary,#17171a));
   --hc-card2:var(--ui-bg-tertiary,var(--ui-bg-quaternary,#1d1d21));
+  --hc-hover:var(--ui-control-hover-background,rgba(255,255,255,.06));
+  --hc-active:var(--ui-control-active-background,rgba(255,255,255,.08));
+  --hc-press:var(--ui-control-press-background,rgba(255,255,255,.12));
   --hc-accent:var(--ui-accent,#7c9cff);
   --hc-warn:var(--ui-yellow,#e2b341);
   --hc-danger:var(--ui-red,#e5534b);
@@ -151,6 +220,7 @@ const CSS = `
 .hc-sel{
   background:transparent;color:var(--hc-text2);border:1px solid var(--hc-line);
   border-radius:6px;padding:4px 8px;font-size:12px;max-width:260px;min-width:0;cursor:pointer;
+  transition:border-color .12s ease,color .12s ease;
 }
 .hc-sel:hover{border-color:var(--hc-line2);}
 .hc-meta{font-size:11px;color:var(--hc-text4);margin-left:auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:46%;}
@@ -159,50 +229,50 @@ const CSS = `
 .hc-hero{font-size:16px;font-weight:500;letter-spacing:-.02em;}
 .hc-dot{width:3px;height:3px;border-radius:50%;background:var(--hc-text4);display:inline-block;}
 .hc-cache{
-  display:inline-flex;align-items:center;gap:5px;background:none;border:none;padding:2px 4px;
+  display:inline-flex;align-items:center;gap:5px;background:none;border:none;padding:2px 5px;
   color:var(--hc-text3);font-size:12px;cursor:pointer;border-radius:4px;
+  transition:background-color .12s ease,color .12s ease,opacity .18s ease;
 }
-.hc-cache:hover{background:var(--ui-control-hover-background,rgba(255,255,255,.06));color:var(--hc-text2);}
-.hc-cache.on{color:var(--hc-text);background:var(--ui-control-active-background,rgba(255,255,255,.08));}
+.hc-cache:hover{background:var(--hc-hover);color:var(--hc-text2);}
+.hc-cache:active{background:var(--hc-press);}
+.hc-cache.on{color:var(--hc-text);background:var(--hc-active);}
 .hc-cache.warn{color:var(--hc-warn);}
 .hc-head-r{display:flex;align-items:center;gap:2px;flex-shrink:0;}
 .hc-btn{
   display:inline-flex;align-items:center;justify-content:center;gap:5px;height:24px;padding:0 7px;
   border:none;border-radius:4px;background:transparent;color:var(--hc-text3);font-size:11px;cursor:pointer;
+  transition:background-color .12s ease,color .12s ease;
 }
-.hc-btn:hover{background:var(--ui-control-hover-background,rgba(255,255,255,.06));color:var(--hc-text);}
+.hc-btn:hover{background:var(--hc-hover);color:var(--hc-text);}
+.hc-btn:active{background:var(--hc-press);}
 .hc-btn.icon{width:24px;padding:0;}
-.hc-btn.on{background:var(--ui-control-active-background,rgba(255,255,255,.08));color:var(--hc-text);}
-.hc-cachepanel{
-  border:1px solid var(--hc-line);border-radius:6px;background:var(--hc-card);
-  padding:8px 10px;margin-top:6px;font-size:11px;color:var(--hc-text2);
-  display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:6px 16px;
-}
-.hc-kv{display:flex;justify-content:space-between;gap:10px;}
-.hc-kv b{font-weight:500;color:var(--hc-text);}
+.hc-btn.on{background:var(--hc-active);color:var(--hc-text);}
 .hc-rail{position:relative;height:8px;margin:8px 0 2px;flex-shrink:0;}
 .hc-rail-track{position:absolute;left:0;right:0;top:2px;height:4px;border-radius:2px;background:var(--hc-card2);}
 .hc-rail-segs{position:absolute;left:0;right:0;top:2px;height:4px;display:flex;gap:1px;align-items:center;overflow:hidden;border-radius:2px;}
-.hc-rail-seg{height:4px;border-radius:1px;min-width:1px;flex-shrink:0;}
+.hc-rail-seg{height:4px;border-radius:1px;min-width:1px;flex-shrink:0;transition:opacity .18s ease,background-color .18s ease;}
 .hc-rail-notch{position:absolute;top:0;width:1.5px;height:8px;border-radius:1px;background:var(--hc-text3);opacity:.85;}
 .hc-sec{margin-top:16px;}
 .hc-sec-h{display:flex;align-items:center;justify-content:space-between;gap:8px;height:22px;margin-bottom:4px;}
 .hc-sec-t{font-size:12px;color:var(--hc-text2);letter-spacing:-.01em;}
 .hc-modes{display:flex;gap:2px;}
-.hc-mode{background:none;border:none;padding:2px 5px;border-radius:3px;font-size:11px;color:var(--hc-text4);cursor:pointer;}
-.hc-mode:hover{color:var(--hc-text2);}
-.hc-mode.on{color:var(--hc-text2);font-weight:500;}
+.hc-mode{background:none;border:none;padding:2px 5px;border-radius:3px;font-size:11px;color:var(--hc-text4);opacity:.48;cursor:pointer;transition:background-color .12s ease,color .12s ease,opacity .12s ease;}
+.hc-mode:hover{background:var(--hc-hover);color:var(--hc-text2);opacity:.8;}
+.hc-mode:active{background:var(--hc-press);}
+.hc-mode.on{color:var(--hc-text2);font-weight:500;opacity:.92;}
 .hc-map-tray{position:relative;padding:3px;border-radius:7px;background:var(--hc-card);border:.5px solid var(--hc-line);width:100%;box-sizing:border-box;}
 .hc-map-inner{position:relative;width:100%;}
 .hc-tile{
   position:absolute;padding:1px;border:none;background:none;cursor:pointer;border-radius:5px;
-  transition:opacity .15s ease;
 }
 .hc-tile-in{
   width:100%;height:100%;border-radius:4px;overflow:hidden;position:relative;padding:6px 7px;
   display:flex;flex-direction:column;justify-content:space-between;
   border:1px solid transparent;
+  transition:background-color .18s ease,border-color .18s ease,box-shadow .18s ease,filter .15s ease;
 }
+.hc-tile:hover .hc-tile-in{filter:brightness(1.12);}
+.hc-tile:active .hc-tile-in{filter:brightness(.88);}
 .hc-tile-name{display:flex;align-items:center;gap:5px;min-width:0;}
 .hc-tile-name span{font-size:11px;font-weight:500;letter-spacing:-.01em;color:var(--hc-text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
 .hc-tile-val{display:flex;align-items:baseline;gap:5px;white-space:nowrap;}
@@ -211,22 +281,17 @@ const CSS = `
 .hc-tile-tok{font-size:10px;color:var(--hc-text3);}
 .hc-tile-ico{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;}
 .hc-tile-mini{position:absolute;left:0;top:0;right:0;bottom:0;padding:5px 6px;display:flex;flex-direction:column;justify-content:space-between;}
-.hc-tile.dim{opacity:.45;}
-.hc-tile.sel .hc-tile-in{box-shadow:inset 0 0 0 1px var(--hc-text3);}
 .hc-card{background:var(--hc-card);border:.5px solid var(--hc-line);border-radius:6px;padding:8px 10px 6px;}
+.hc-dotgrid{background-image:radial-gradient(color-mix(in srgb,currentColor 11%,transparent) 1px,transparent 1px);background-size:9px 9px;background-position:center;}
 .hc-chart{position:relative;display:flex;align-items:flex-end;gap:2px;height:44px;}
-.hc-bar{flex:1;min-width:1px;border-radius:1.5px 1.5px 1px 1px;position:relative;transition:opacity .12s ease;}
-.hc-bar.dim{opacity:.24;}
-.hc-bar.hi{outline:1.5px solid var(--hc-text);outline-offset:-1px;}
-.hc-bar.peak{opacity:.98;}
-.hc-bar.norm{opacity:.72;}
+.hc-bar{flex:1;min-width:1px;border-radius:1.5px 1.5px 1px 1px;position:relative;transition:opacity .15s ease,background-color .15s ease;}
 .hc-axis{display:flex;justify-content:space-between;gap:8px;font-size:10px;color:var(--hc-text3);margin-top:3px;}
 .hc-axis span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
 .hc-axis .r{color:var(--hc-text2);}
 .hc-cache-card{min-height:56px;display:flex;flex-direction:column;justify-content:center;gap:6px;}
 .hc-cache-big{font-size:20px;font-weight:600;letter-spacing:-.02em;}
 .hc-cache-bar{height:4px;border-radius:2px;background:var(--hc-card2);position:relative;overflow:hidden;}
-.hc-cache-fill{position:absolute;left:0;top:0;bottom:0;border-radius:2px;background:var(--hc-text2);opacity:.7;}
+.hc-cache-fill{position:absolute;left:0;top:0;bottom:0;border-radius:2px;background:var(--hc-text2);opacity:.7;transition:width .3s ease;}
 .hc-cache-meta{display:flex;gap:14px;flex-wrap:wrap;font-size:10px;color:var(--hc-text3);}
 .hc-group{margin-top:14px;}
 .hc-group-h{display:flex;align-items:center;justify-content:space-between;font-size:12px;color:var(--hc-text2);margin-bottom:4px;}
@@ -234,67 +299,104 @@ const CSS = `
 .hc-row{
   display:flex;align-items:center;gap:8px;width:100%;height:28px;padding:0 12px;border:none;background:none;
   color:var(--hc-text);font-size:13px;letter-spacing:-.01em;cursor:pointer;text-align:left;position:relative;
+  transition:background-color .18s ease,opacity .18s ease;
 }
 .hc-row + .hc-row::before{content:'';position:absolute;left:0;right:0;top:0;height:.5px;background:var(--hc-line);}
-.hc-row:hover,.hc-row.hov{background:var(--ui-control-hover-background,rgba(255,255,255,.045));}
-.hc-row.sel{background:var(--ui-control-active-background,rgba(255,255,255,.07));}
-.hc-row.dim{opacity:.54;}
+.hc-row:hover,.hc-row.hov{background:var(--hc-hover);}
+.hc-row:active{background:var(--hc-press);}
+.hc-row.sel{background:var(--hc-active);}
+.hc-row.dim1{opacity:.54;}
+.hc-row.dim2{opacity:.70;}
 .hc-row-lbl{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
 .hc-row-hint{font-size:11px;color:var(--hc-text3);white-space:nowrap;}
-.hc-row-bar{width:96px;height:3px;border-radius:1.5px;background:var(--hc-card2);position:relative;flex-shrink:0;overflow:hidden;}
+.hc-row-bar{width:96px;height:3px;border-radius:1.5px;background:var(--hc-card2);position:relative;flex-shrink:0;overflow:hidden;transition:opacity .18s ease;}
 .hc-row-bar i{position:absolute;left:0;top:0;bottom:0;border-radius:1.5px;display:block;}
 .hc-row-tok{width:44px;text-align:right;white-space:nowrap;}
 .hc-row-pct{width:38px;text-align:right;white-space:nowrap;font-size:11px;color:var(--hc-text3);}
 .hc-row-chev{color:var(--hc-text4);transition:transform .15s ease;flex-shrink:0;}
 .hc-row-chev.open{transform:rotate(90deg);}
-.hc-sub{padding:2px 12px 6px 34px;}
+.hc-sub{padding:2px 12px 4px 34px;background:var(--hc-card);}
 .hc-sub-row{
-  display:flex;align-items:center;gap:8px;width:100%;min-height:24px;padding:2px 0;border:none;background:none;
-  color:var(--hc-text2);font-size:12px;cursor:pointer;text-align:left;
+  display:flex;align-items:center;gap:8px;width:100%;min-height:25px;padding:2px 0;border:none;background:none;
+  color:var(--hc-text2);font-size:12px;cursor:pointer;text-align:left;border-radius:4px;
+  transition:background-color .14s ease,color .14s ease;
 }
-.hc-sub-row:hover{color:var(--hc-text);}
+.hc-sub-row:hover{color:var(--hc-text);background:var(--hc-hover);}
+.hc-sub-row:active{background:var(--hc-press);}
 .hc-sub-dot{width:4px;height:4px;border-radius:50%;flex-shrink:0;}
 .hc-sub-lbl{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
 .hc-sub-tok{color:var(--hc-text3);white-space:nowrap;}
-.hc-sub-foot{display:flex;gap:12px;align-items:center;padding:4px 0 2px;font-size:11px;color:var(--hc-text3);}
-.hc-link{background:none;border:none;padding:0;color:var(--hc-accent);font-size:11px;cursor:pointer;}
-.hc-link:hover{text-decoration:underline;}
+.hc-sub-chev{color:var(--hc-text4);opacity:0;transform:translateX(-3px);transition:opacity .14s ease,transform .14s ease;flex-shrink:0;display:inline-flex;}
+.hc-sub-row:hover .hc-sub-chev{opacity:1;transform:none;}
+.hc-sub-footrow{
+  display:flex;align-items:center;gap:8px;width:100%;min-height:24px;padding:2px 0;border:none;background:none;border-radius:4px;
+  color:var(--hc-text3);font-size:11px;cursor:pointer;text-align:left;font-variant-numeric:tabular-nums;
+  transition:background-color .14s ease,color .14s ease;
+}
+.hc-sub-footrow:hover{color:var(--hc-text2);background:var(--hc-hover);}
+.hc-sub-footrow:active{background:var(--hc-press);}
+.hc-sub-note{font-size:11px;color:var(--hc-text4);padding:4px 2px 4px 0;line-height:1.5;}
 .hc-status{border:.5px solid var(--hc-line);border-radius:6px;background:var(--hc-card);padding:22px 16px;text-align:center;color:var(--hc-text2);display:flex;flex-direction:column;align-items:center;gap:8px;margin-top:14px;}
 .hc-status .t{color:var(--hc-text);font-weight:500;}
 .hc-status .d{font-size:12px;color:var(--hc-text3);}
 .hc-warn{font-size:11px;color:var(--hc-warn);margin-top:6px;}
 .hc-skel{background:var(--hc-line);opacity:.4;border-radius:4px;animation:hcp 1.2s infinite;}
 @keyframes hcp{0%,100%{opacity:.32}50%{opacity:.14}}
-.hc-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:20px;z-index:60;}
+.hc-backdrop{
+  position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:20px;z-index:60;
+  animation:hcFade .15s ease-out;
+}
 .hc-dialog{
   width:min(1000px,100%);height:min(86vh,760px);background:var(--ui-bg-card,var(--ui-bg-elevated,#141416));
   border:1px solid var(--hc-line2);border-radius:10px;display:flex;flex-direction:column;overflow:hidden;
   box-shadow:0 24px 64px rgba(0,0,0,.5);color:var(--hc-text);
+  animation:hcPop .18s cubic-bezier(.2,.8,.3,1);
 }
+@keyframes hcFade{from{opacity:0}to{opacity:1}}
+@keyframes hcPop{from{opacity:0;transform:scale(.985) translateY(5px)}to{opacity:1;transform:none}}
 .hc-dialog-h{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--hc-line);flex-shrink:0;}
 .hc-dialog-t{font-size:13px;font-weight:600;}
 .hc-dialog-b{display:flex;flex:1;min-height:0;}
+.hc-tape{flex-shrink:0;padding:2px 6px 0;}
+.hc-tape-frame{position:relative;height:12px;}
+.hc-tape-track{position:absolute;left:0;right:0;top:3px;height:6px;border-radius:1.5px;background:var(--hc-card2);}
+.hc-tape-segs{position:absolute;left:0;right:0;top:0;bottom:0;display:flex;gap:1px;align-items:center;}
+.hc-tape-seg{min-width:1.5px;border:none;padding:0;background:none;cursor:pointer;border-radius:1.5px;flex-basis:0;transition:height .15s ease,opacity .15s ease,background-color .15s ease;}
+.hc-tape-div{width:1px;height:12px;margin:0 2px;background:var(--hc-line2);opacity:.7;flex-shrink:0;}
+.hc-tape-read{display:flex;align-items:center;justify-content:space-between;gap:12px;height:16px;margin-top:5px;font-size:11px;color:var(--hc-text3);}
+.hc-tape-read .l{display:flex;align-items:center;gap:6px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
 .hc-raw-list{width:270px;border-right:1px solid var(--hc-line);overflow-y:auto;flex-shrink:0;padding:6px;}
 .hc-raw-filter{display:flex;gap:4px;padding:6px 6px 8px;flex-wrap:wrap;border-bottom:1px solid var(--hc-line);flex-shrink:0;}
-.hc-chip{background:none;border:1px solid var(--hc-line);border-radius:999px;padding:2px 9px;font-size:11px;color:var(--hc-text3);cursor:pointer;}
-.hc-chip:hover{color:var(--hc-text);}
+.hc-chip{background:none;border:1px solid var(--hc-line);border-radius:999px;padding:2px 9px;font-size:11px;color:var(--hc-text3);cursor:pointer;transition:background-color .12s ease,color .12s ease,border-color .12s ease;}
+.hc-chip:hover{color:var(--hc-text);background:var(--hc-hover);}
+.hc-chip:active{background:var(--hc-press);}
 .hc-chip.on{border-color:var(--hc-text3);color:var(--hc-text);}
+.hc-raw-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 7px 3px;font-size:10.5px;font-weight:500;letter-spacing:.02em;color:var(--hc-text4);}
+.hc-raw-head b{font-weight:500;font-variant-numeric:tabular-nums;color:var(--hc-text4);}
 .hc-raw-item{
   display:flex;align-items:center;gap:7px;width:100%;padding:5px 7px;border:none;background:none;border-radius:5px;
   color:var(--hc-text2);font-size:12px;cursor:pointer;text-align:left;
 }
-.hc-raw-item:hover{background:var(--ui-control-hover-background,rgba(255,255,255,.05));color:var(--hc-text);}
-.hc-raw-item.on{background:var(--ui-control-active-background,rgba(255,255,255,.09));color:var(--hc-text);}
+.hc-raw-item:hover{background:var(--hc-hover);color:var(--hc-text);}
+.hc-raw-item:active{background:var(--hc-press);}
+.hc-raw-item.on{background:var(--hc-active);color:var(--hc-text);}
+.hc-raw-item.on span.l{font-weight:500;}
 .hc-raw-item span.l{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
-.hc-raw-item span.t{font-size:10px;color:var(--hc-text4);white-space:nowrap;}
+.hc-raw-item span.t{font-size:10px;color:var(--hc-text4);white-space:nowrap;font-variant-numeric:tabular-nums;}
+.hc-raw-item.on span.t{color:var(--hc-text3);}
 .hc-raw-view{flex:1;min-width:0;display:flex;flex-direction:column;}
 .hc-raw-view-h{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 12px;border-bottom:1px solid var(--hc-line);font-size:11px;color:var(--hc-text3);flex-shrink:0;}
 .hc-raw-view-h .l{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--hc-text2);}
+.hc-nav-btn{width:26px;height:26px;padding:0;border-radius:5px;font-size:15px;}
+.hc-nav-btn:disabled{opacity:.25;cursor:default;background:none!important;}
 .hc-raw-pre{
   flex:1;overflow:auto;margin:0;padding:12px 14px;font-family:var(--hc-mono);font-size:11.5px;line-height:1.55;
   white-space:pre-wrap;word-break:break-word;color:var(--hc-text2);
 }
 .hc-empty-raw{flex:1;display:flex;align-items:center;justify-content:center;color:var(--hc-text3);font-size:12px;}
+@media (prefers-reduced-motion: reduce){
+  .hc-root *,.hc-dialog,.hc-backdrop{transition:none!important;animation:none!important;}
+}
 @media (max-width:640px){
   .hc-root{padding:12px 12px 64px;font-size:12.5px;}
   .hc-meta{max-width:100%;margin-left:0;flex-basis:100%;}
@@ -486,8 +588,102 @@ function useElWidth() {
   return [setNode, w]
 }
 
+// ── wire-order tape (opencode raw_modal_views.js buildOrderTape) ──────────
+function OrderTape({ parts, pickedId, hovId, onSelect, onEnter, onLeave }) {
+  const { bins, offsets } = useMemo(() => {
+    const tot = Math.max(1, parts.reduce((a, p) => a + (p.tokens || 0), 0))
+    const minShare = parts.length > 180 ? 0.011 : parts.length > 80 ? 0.006 : 0.003
+    const off = new Map()
+    let run = 0
+    for (const p of parts) {
+      off.set(p.id, run)
+      run += p.tokens || 0
+    }
+    const bs = []
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i]
+      const w = Math.max(1, p.tokens || 0)
+      const isSel = p.id === pickedId
+      const prev = bs[bs.length - 1]
+      if (!isSel && prev && !prev.hasSel && prev.group === p.group && w / tot < minShare && prev.weight / tot < minShare * 2.4) {
+        prev.weight += w
+        prev.endI = i
+        if (w > prev.maxW) {
+          prev.maxW = w
+          prev.rep = p
+        }
+      } else {
+        bs.push({ group: p.group, weight: w, maxW: w, startI: i, endI: i, rep: p, hasSel: isSel })
+      }
+    }
+    return { bins: bs, offsets: off, tot }
+  }, [parts, pickedId])
+
+  const hovIdx = hovId != null ? parts.findIndex(p => p.id === hovId) : -1
+  const tot = Math.max(1, parts.reduce((a, p) => a + (p.tokens || 0), 0))
+  const active = (hovIdx >= 0 ? parts[hovIdx] : null) || parts.find(p => p.id === pickedId) || parts[0] || null
+  const activeOff = active ? offsets.get(active.id) || 0 : 0
+
+  const segs = []
+  let prevGroup = null
+  for (let i = 0; i < bins.length; i++) {
+    const b = bins[i]
+    if (prevGroup !== null && prevGroup !== b.group) {
+      segs.push(h('span', { key: 'd' + i, className: 'hc-tape-div' }))
+    }
+    prevGroup = b.group
+    const selHere = pickedId != null && pickedRange(b, parts, pickedId)
+    const hovHere = hovIdx >= 0 && hovIdx >= b.startI && hovIdx <= b.endI
+    const segH = selHere ? 12 : hovHere ? 10 : 6
+    const fill = selHere ? 'var(--hc-text)' : hueOf(b.rep.bucket)
+    const op = selHere ? 1 : hovHere ? 0.96 : hovIdx >= 0 ? 0.22 : 0.46
+    segs.push(
+      h('button', {
+        key: 's' + i,
+        type: 'button',
+        className: 'hc-tape-seg',
+        style: { flexGrow: b.weight, height: segH, background: fill, opacity: op },
+        title: `${b.rep.label} · ${fmtTok(b.rep.tokens)} tok — click to open`,
+        'aria-label': b.rep.label,
+        onMouseEnter: () => onEnter(b.rep.id),
+        onMouseLeave: () => onLeave(b.rep.id),
+        onClick: () => onSelect(b.rep)
+      })
+    )
+  }
+
+  return h(
+    'div',
+    { className: 'hc-tape' },
+    h('div', { className: 'hc-tape-frame' }, h('div', { className: 'hc-tape-track' }), h('div', { className: 'hc-tape-segs' }, segs)),
+    h(
+      'div',
+      { className: 'hc-tape-read' },
+      active
+        ? h(
+            'span',
+            { className: 'l' },
+            h('i', { style: { width: 5, height: 5, borderRadius: 2, background: hueOf(active.bucket), opacity: 0.9, flexShrink: 0, display: 'inline-block' } }),
+            h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis' } }, active.label),
+            active.tokens > 0 ? h('span', { className: 'hc-num', style: { color: 'var(--hc-text4)', flexShrink: 0 } }, fmtTok(active.tokens)) : null
+          )
+        : h('span'),
+      active
+        ? h('span', { className: 'hc-num', title: `~${fmtNum(activeOff)} tokens into the prompt` }, `${Math.round((activeOff / tot) * 100)}%`)
+        : null
+    )
+  )
+}
+function pickedRange(bin, parts, pickedId) {
+  // selected part id → index, kept cheap by scanning bin boundaries only
+  for (let i = bin.startI; i <= bin.endI; i++) {
+    if (parts[i] && parts[i].id === pickedId) return true
+  }
+  return false
+}
+
 // ── raw modal ─────────────────────────────────────────────────────────────
-function RawModal({ sid, profile, initialId, initialQuery, initialBucket, onClose }) {
+function RawModal({ sid, profile, initialId, initialQuery, initialBucket, onBusy, onClose }) {
   const [data, setData] = useState(null)
   const [err, setErr] = useState(null)
   const [group, setGroup] = useState(initialBucket ? (initialBucket === 'catalog' || initialBucket === 'mcp' ? 'setup' : 'all') : 'all')
@@ -495,11 +691,14 @@ function RawModal({ sid, profile, initialId, initialQuery, initialBucket, onClos
   const [q, setQ] = useState(initialId ? '' : initialQuery || '')
   const [picked, setPicked] = useState(initialId || null)
   const [copied, setCopied] = useState(false)
+  const [hovP, enterP, leaveP, resetP] = useGraceHover(RAW_HOVER_LEAVE_MS)
+  const listRef = useRef(null)
 
   useEffect(() => {
     let alive = true
     setData(null)
     setErr(null)
+    if (onBusy) onBusy(true)
     const url = `/session/${encodeURIComponent(sid)}/raw${profile && profile !== 'default' ? `?profile=${encodeURIComponent(profile)}` : ''}`
     rest(url)
       .then(d => {
@@ -508,9 +707,13 @@ function RawModal({ sid, profile, initialId, initialQuery, initialBucket, onClos
         if (!initialId && d.parts && d.parts.length) setPicked(d.parts[0].id)
       })
       .catch(e => alive && setErr(errText(e)))
+      .finally(() => {
+        if (alive && onBusy) onBusy(false)
+      })
     return () => {
       alive = false
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sid, profile])
 
   useEffect(() => {
@@ -531,7 +734,65 @@ function RawModal({ sid, profile, initialId, initialQuery, initialBucket, onClos
       return true
     })
   }, [parts, group, q, bucket])
+
+  // grouped rail entries with setup/session headers carrying counts + tokens
+  const entries = useMemo(() => {
+    const stats = {}
+    for (const p of parts) {
+      const s = stats[p.group] || (stats[p.group] = { n: 0, tok: 0 })
+      s.n++
+      s.tok += p.tokens || 0
+    }
+    const out = []
+    let lastG = null
+    for (const p of shown) {
+      if (p.group !== lastG) {
+        lastG = p.group
+        const s = stats[p.group] || { n: 0, tok: 0 }
+        out.push({ kind: 'head', key: 'h-' + p.group, g: p.group, n: s.n, tok: s.tok })
+      }
+      out.push({ kind: 'item', key: p.id, p })
+    }
+    return out
+  }, [shown, parts])
+
   const cur = parts.find(p => p.id === picked) || shown[0] || null
+
+  // scroll the rail to the picked row whenever the selection changes from
+  // anywhere (tape click, prev/next, ledger deep-link). Effects run after
+  // commit, so the row node already exists — no rAF needed.
+  useEffect(() => {
+    if (!picked || !listRef.current) return
+    const el = listRef.current.querySelector(`[data-part="${(window.CSS && CSS.escape ? CSS.escape(picked) : picked)}"]`)
+    if (el) el.scrollIntoView({ block: 'nearest' })
+  }, [picked, group, bucket, data])
+
+  // opencode selectPartFromNav: stepping to a part hidden by the active
+  // filter resets the filter instead of failing silently
+  const selectPart = useCallback(
+    p => {
+      if (group !== 'all' && p.group !== group) {
+        resetP()
+        setGroup('all')
+        setBucket(null)
+      } else if (bucket && p.bucket !== bucket) {
+        setBucket(null)
+      }
+      setPicked(p.id)
+    },
+    [group, bucket, resetP]
+  )
+
+  const curIdx = cur ? parts.findIndex(p => p.id === cur.id) : -1
+  const step = useCallback(
+    delta => {
+      if (curIdx < 0 || !parts.length) return
+      const ni = curIdx + delta
+      if (ni < 0 || ni >= parts.length) return
+      selectPart(parts[ni])
+    },
+    [curIdx, parts, selectPart]
+  )
 
   const copy = () => {
     if (!cur) return
@@ -561,12 +822,22 @@ function RawModal({ sid, profile, initialId, initialQuery, initialBucket, onClos
           h(Icon, { name: 'x', size: 14 })
         )
       ),
+      parts.length
+        ? h(OrderTape, {
+            parts,
+            pickedId: cur ? cur.id : null,
+            hovId: hovP,
+            onSelect: selectPart,
+            onEnter: enterP,
+            onLeave: leaveP
+          })
+        : null,
       h(
         'div',
         { className: 'hc-dialog-b' },
         h(
           'div',
-          { className: 'hc-raw-list' },
+          { className: 'hc-raw-list', ref: listRef },
           h(
             'div',
             { className: 'hc-raw-filter' },
@@ -608,28 +879,39 @@ function RawModal({ sid, profile, initialId, initialQuery, initialBucket, onClos
             ? h('div', { className: 'hc-status' }, h('div', { className: 'd' }, 'Could not load raw context: ' + err))
             : !data
               ? h('div', { style: { padding: 12 } }, [h('div', { key: 1, className: 'hc-skel', style: { height: 22, marginBottom: 6 } }), h('div', { key: 2, className: 'hc-skel', style: { height: 22, marginBottom: 6 } }), h('div', { key: 3, className: 'hc-skel', style: { height: 22 } })])
-              : shown.map(p =>
-                  h(
-                    'button',
-                    {
-                      key: p.id,
-                      type: 'button',
-                      className: 'hc-raw-item' + (cur && cur.id === p.id ? ' on' : ''),
-                      onClick: () => setPicked(p.id)
-                    },
-                    h('i', {
-                      style: {
-                        width: 6,
-                        height: 6,
-                        borderRadius: 2,
-                        background: hueOf(p.bucket),
-                        flexShrink: 0,
-                        display: 'inline-block'
-                      }
-                    }),
-                    h('span', { className: 'l' }, p.label),
-                    h('span', { className: 't' }, fmtTok(p.tokens))
-                  )
+              : entries.map(e =>
+                  e.kind === 'head'
+                    ? h(
+                        'div',
+                        { key: e.key, className: 'hc-raw-head' },
+                        h('span', null, e.g === 'setup' ? 'SETUP & RULES' : 'SESSION'),
+                        h('b', null, `${e.n} · ${fmtTok(e.tok)}`)
+                      )
+                    : h(
+                        'button',
+                        {
+                          key: e.key,
+                          type: 'button',
+                          'data-part': e.p.id,
+                          className: 'hc-raw-item' + (cur && cur.id === e.p.id ? ' on' : '') + (hovP === e.p.id ? ' hovp' : ''),
+                          onMouseEnter: () => enterP(e.p.id),
+                          onMouseLeave: () => leaveP(e.p.id),
+                          onClick: () => setPicked(e.p.id)
+                        },
+                        h('i', {
+                          style: {
+                            width: 6,
+                            height: 6,
+                            borderRadius: 2,
+                            background: hueOf(e.p.bucket),
+                            opacity: cur && cur.id === e.p.id ? 1 : 0.52,
+                            flexShrink: 0,
+                            display: 'inline-block'
+                          }
+                        }),
+                        h('span', { className: 'l' }, e.p.label),
+                        h('span', { className: 't' }, fmtTok(e.p.tokens))
+                      )
                 )
         ),
         h(
@@ -652,10 +934,24 @@ function RawModal({ sid, profile, initialId, initialQuery, initialBucket, onClos
                     cur.truncated ? ' · truncated' : ''
                   ),
                   h(
-                    'button',
-                    { type: 'button', className: 'hc-btn', onClick: copy, title: 'Copy text' },
-                    h(Icon, { name: 'copy', size: 12 }),
-                    copied ? 'Copied' : 'Copy'
+                    'span',
+                    { style: { display: 'inline-flex', gap: 4, alignItems: 'center', flexShrink: 0 } },
+                    h(
+                      'button',
+                      { type: 'button', className: 'hc-btn hc-nav-btn', onClick: () => step(-1), disabled: curIdx <= 0, title: 'Previous part', 'aria-label': 'Previous part' },
+                      h(Icon, { name: 'chevl', size: 12 })
+                    ),
+                    h(
+                      'button',
+                      { type: 'button', className: 'hc-btn hc-nav-btn', onClick: () => step(1), disabled: curIdx < 0 || curIdx >= parts.length - 1, title: 'Next part', 'aria-label': 'Next part' },
+                      h(Icon, { name: 'chev', size: 12 })
+                    ),
+                    h(
+                      'button',
+                      { type: 'button', className: 'hc-btn', onClick: copy, title: 'Copy text' },
+                      h(Icon, { name: 'copy', size: 12 }),
+                      copied ? 'Copied' : 'Copy'
+                    )
                   )
                 ),
                 h('pre', { key: 'p', className: 'hc-raw-pre' }, cur.text || '(empty)')
@@ -676,10 +972,10 @@ function ContextPage() {
   const [profile, setProfile] = useState(null)
   const prevFocus = useRef(focusedStored)
   const [sel, setSel] = useState(null)
-  const [hov, setHov] = useState(null)
+  const [hov, enterHov, leaveHov, resetHov] = useGraceHover(HOVER_LEAVE_MS)
   const [expanded, setExpanded] = useState({})
   const [mode, setMode] = useState('added')
-  const [cacheOpen, setCacheOpen] = useState(false)
+  const [rawBusy, setRawBusy] = useState(false)
   const [raw, setRaw] = useState(null)
   const [mapNodeRef, mapW] = useElWidth()
 
@@ -688,7 +984,7 @@ function ContextPage() {
       prevFocus.current = focusedStored
       setPickedSid(null)
       setSel(null)
-      setHov(null)
+      resetHov()
     }
   }, [focusedStored])
 
@@ -776,15 +1072,7 @@ function ContextPage() {
         label: 'Unattributed',
         group: 'setup',
         tokens: unattributed,
-        items: [
-          {
-            label: 'Residual between the provider prompt total and the estimate',
-            tokens: unattributed,
-            disp: unattributed,
-            chars: 0,
-            ref: { kind: 'note' }
-          }
-        ]
+        items: []
       })
     }
     const total = Math.max(1, used)
@@ -811,15 +1099,19 @@ function ContextPage() {
     }
   }, [snap, rpc])
 
+  // buckets under 1.8% fold into the Setup/Other tile (opencode computeSmallSet)
+  const smalls = useMemo(
+    () => new Set(view ? view.forMap.filter(b => b.tokens / Math.max(1, view.used) < 0.018).map(b => b.id) : []),
+    [view]
+  )
   const focusKey = hov || sel
-  const focusMatches = id => {
-    if (!focusKey) return true
-    if (focusKey === SMALL_KEY) {
-      const smalls = (view ? view.forMap : []).filter(b => b.tokens / Math.max(1, view.used) < 0.018)
-      return smalls.some(b => b.id === id)
-    }
-    return focusKey === id
+  const catHit = (focusId, catId) => {
+    if (!focusId) return false
+    if (focusId === SMALL_KEY) return catId === SMALL_KEY || smalls.has(catId)
+    return focusId === catId || (catId === SMALL_KEY && smalls.has(focusId))
   }
+  // dim tier: 0 focused/neutral · 1 selection-dim · 2 hover-dim (hover wins)
+  const dimOf = id => (focusKey && !catHit(focusKey, id) ? (hov ? 2 : 1) : 0)
 
   if (!sid) {
     return h(
@@ -878,7 +1170,7 @@ function ContextPage() {
         onChange: e => {
           setPickedSid(e.target.value === focusedStored ? null : e.target.value)
           setSel(null)
-          setHov(null)
+          resetHov()
         }
       },
       sessionList.length === 0 ? h('option', { value: sid }, snap ? snap.session.title : sid) : null,
@@ -913,8 +1205,16 @@ function ContextPage() {
     const cache = view.cache || {}
     const cachePct = cache.pct
     const cacheWarn = cachePct != null && cachePct < 50
+    const cacheActive = mode === 'cache'
     const comp = g.compaction_trigger && g.limit ? Math.min(100, (g.compaction_trigger / g.limit) * 100) : null
     const railSegs = view.forMap.filter(b => b.tokens / Math.max(1, view.used) >= 0.0025)
+    const cacheTitle = cachePct != null
+      ? `Cache hit ${cachePct.toFixed(2).replace(/\.?0+$/, '')}% — click to ${cacheActive ? 'leave' : 'show'} cache mode` +
+        (cache.read != null ? ` · read ${fmtInt(cache.read)}` : '') +
+        (cache.fresh != null ? ` · fresh ${fmtInt(cache.fresh)}` : '') +
+        (cache.write ? ` · write ${fmtInt(cache.write)}` : '') +
+        (cache.requests != null ? ` · ${fmtInt(cache.requests)} requests` : '')
+      : 'Prompt-cache hits for this session'
     header = h(
       'div',
       null,
@@ -923,7 +1223,10 @@ function ContextPage() {
         { className: 'hc-head' },
         h(
           'div',
-          { className: 'hc-head-l' },
+          {
+            className: 'hc-head-l',
+            title: `${prefix}${pct}% context used · ${g.limit ? `${fmtNum(view.used)} / ${fmtNum(g.limit)} tokens` : `${fmtNum(view.used)} tokens`}`
+          },
           h(Ring, { pct: pctShown, size: 18, stroke: 2 }),
           h('span', { className: 'hc-hero hc-num' }, `${prefix}${pct}%`),
           h('span', { className: 'hc-dot' }),
@@ -943,9 +1246,9 @@ function ContextPage() {
                 'button',
                 {
                   type: 'button',
-                  className: 'hc-cache' + (cacheOpen ? ' on' : '') + (cacheWarn ? ' warn' : ''),
-                  onClick: () => setCacheOpen(v => !v),
-                  title: 'Prompt-cache hits for this session'
+                  className: 'hc-cache' + (cacheActive ? ' on' : '') + (cacheWarn ? ' warn' : ''),
+                  onClick: () => setMode(m => (m === 'cache' ? 'added' : 'cache')),
+                  title: cacheTitle
                 },
                 'Cache hit ' + cachePct.toFixed(2).replace(/\.?0+$/, '') + '%'
               )
@@ -965,7 +1268,7 @@ function ContextPage() {
               onClick: () => setRaw({ sid, profile, initialId: null }),
               title: 'Show every injected block and message verbatim'
             },
-            'Raw'
+            h('span', { style: { opacity: rawBusy ? 0.45 : 1 } }, 'Raw')
           ),
           h(
             'button',
@@ -997,30 +1300,6 @@ function ContextPage() {
           )
         )
       ),
-      cacheOpen && cachePct != null
-        ? h(
-            'div',
-            { className: 'hc-cachepanel' },
-            h('div', { className: 'hc-kv' }, h('span', null, 'Read from cache'), h('b', { className: 'hc-num' }, fmtInt(cache.read))),
-            h('div', { className: 'hc-kv' }, h('span', null, 'Fresh input'), h('b', { className: 'hc-num' }, fmtInt(cache.fresh))),
-            h('div', { className: 'hc-kv' }, h('span', null, 'Cache write'), h('b', { className: 'hc-num' }, fmtInt(cache.write))),
-            h('div', { className: 'hc-kv' }, h('span', null, 'Requests'), h('b', { className: 'hc-num' }, fmtInt(cache.requests))),
-            h(
-              'div',
-              { className: 'hc-kv' },
-              h('span', null, 'Scope'),
-              h('b', null, 'full session')
-            ),
-            view.clock && view.clock.read != null
-              ? h(
-                  'div',
-                  { className: 'hc-kv' },
-                  h('span', null, 'Last request read'),
-                  h('b', { className: 'hc-num' }, fmtInt(view.clock.read) + (view.clock.ttl ? ' · ' + view.clock.ttl : ''))
-                )
-              : null
-          )
-        : null,
       h(
         'div',
         { className: 'hc-rail', title: g.compaction_trigger ? `Tick marks auto-compact trigger (${fmtTok(g.compaction_trigger)} · ${Math.round((g.threshold || 0) * 100)}% of window)` : undefined },
@@ -1028,18 +1307,20 @@ function ContextPage() {
         h(
           'div',
           { className: 'hc-rail-segs' },
-          railSegs.map(b =>
-            h('span', {
+          railSegs.map(b => {
+            const dim = dimOf(b.id)
+            const hit = focusKey ? catHit(focusKey, b.id) : false
+            return h('span', {
               key: b.id,
               className: 'hc-rail-seg',
               style: {
                 flexGrow: Math.max(1, b.tokens),
                 flexBasis: 0,
-                background: hueOf(b.id),
-                opacity: focusKey && !focusMatches(b.id) ? 0.28 : focusKey && focusMatches(b.id) ? 1 : 0.9
+                background: hit ? 'var(--hc-text)' : b.id === 'unattributed' ? 'var(--hc-card2)' : hueOf(b.id),
+                opacity: dim === 2 ? 0.36 : dim === 1 ? 0.28 : hit ? 1 : 0.9
               }
             })
-          )
+          })
         ),
         comp != null ? h('div', { className: 'hc-rail-notch', style: { left: `calc(${comp}% - .75px)` } }) : null
       )
@@ -1063,15 +1344,23 @@ function ContextPage() {
           map
           ? map.tiles.map(t => {
               const hue = hueOf(t.cat)
-              const foc = focusKey && (focusKey === t.cat || (focusKey === SMALL_KEY && t.cat === SMALL_KEY))
-              const dim = focusKey && !foc
+              const isUnattr = t.cat === 'unattributed'
+              const dim = dimOf(t.cat)
+              const dimA = dim === 2 ? 0.62 : dim === 1 ? 0.42 : 1
+              const fillMix = dim === 2 ? 10.5 : dim === 1 ? 7 : 17
               const isSel = sel && (sel === t.cat || (sel === SMALL_KEY && t.cat === SMALL_KEY))
+              const foc = focusKey ? catHit(focusKey, t.cat) : false
+              const bAlpha = isSel ? 80 : foc ? 55 : 24
+              const baseFill = `color-mix(in srgb, ${hue} ${fillMix}%, var(--hc-card))`
+              const bg = isUnattr
+                ? `repeating-linear-gradient(45deg, ${hue} 0 1px, transparent 1px 5px), ${baseFill}`
+                : `linear-gradient(rgba(255,255,255,.05), rgba(255,255,255,0) 60%), ${baseFill}`
               return h(
                 'button',
                 {
                   key: t.id,
                   type: 'button',
-                  className: 'hc-tile' + (t.tall ? ' tall' : '') + (dim ? ' dim' : '') + (isSel ? ' sel' : ''),
+                  className: 'hc-tile' + (t.tall ? ' tall' : '') + (isSel ? ' sel' : ''),
                   style: {
                     left: t.x + 2,
                     top: t.y + 2,
@@ -1079,8 +1368,9 @@ function ContextPage() {
                     height: t.h - 2
                   },
                   title: `${t.label} · ${fmtTok(t.value)} tokens (${fmtPct(t.share)}) — click to ${isSel ? 'clear filter' : 'filter'}`,
-                  onMouseEnter: () => setHov(t.cat),
-                  onMouseLeave: () => setHov(null),
+                  'aria-pressed': isSel ? 'true' : 'false',
+                  onMouseEnter: () => enterHov(t.cat),
+                  onMouseLeave: () => leaveHov(t.cat),
                   onClick: () => {
                     setSel(v => (v === t.cat || (v === SMALL_KEY && t.cat === SMALL_KEY) ? null : t.cat))
                     if (t.cat !== SMALL_KEY) {
@@ -1093,8 +1383,8 @@ function ContextPage() {
                   {
                     className: 'hc-tile-in',
                     style: {
-                      background: `color-mix(in srgb, ${hue} 17%, var(--hc-card))`,
-                      borderColor: `color-mix(in srgb, ${hue} ${foc ? 55 : 24}%, transparent)`
+                      background: bg,
+                      borderColor: `color-mix(in srgb, ${hue} ${bAlpha}%, transparent)`
                     }
                   },
                   t.showName
@@ -1102,13 +1392,13 @@ function ContextPage() {
                         h(
                           'span',
                           { key: 'name', className: 'hc-tile-name' },
-                          h(Icon, { name: catOf(t.cat).icon, size: 12, color: hue, opacity: dim ? 0.5 : 1 }),
-                          h('span', null, t.label)
+                          h(Icon, { name: catOf(t.cat).icon, size: 12, color: hue, opacity: dimA }),
+                          h('span', { style: { opacity: dimA } }, t.label)
                         ),
                         t.showVal
                           ? h(
                               'span',
-                              { key: 'val', className: 'hc-tile-val' },
+                              { key: 'val', className: 'hc-tile-val', style: { opacity: dimA } },
                               h('span', { className: 'hc-tile-pct hc-num' }, fmtPct(t.share)),
                               t.tall ? h('span', { className: 'hc-tile-tok hc-num' }, fmtTok(t.value)) : null
                             )
@@ -1117,10 +1407,10 @@ function ContextPage() {
                     : t.mini
                       ? t.rw >= 46 && t.rh >= 58
                         ? [
-                            h('span', { key: 'i', className: 'hc-tile-ico', style: { position: 'static', alignItems: 'flex-start', justifyContent: 'flex-start' } }, h(Icon, { name: catOf(t.cat).icon, size: 13, color: hue, opacity: dim ? 0.5 : 1 })),
+                            h('span', { key: 'i', className: 'hc-tile-ico', style: { position: 'static', alignItems: 'flex-start', justifyContent: 'flex-start' } }, h(Icon, { name: catOf(t.cat).icon, size: 13, color: hue, opacity: dimA })),
                             h('span', { key: 'p', className: 'hc-tile-pct hc-num', style: { position: 'static', fontSize: 12, fontWeight: 500, color: 'var(--hc-text)' } }, fmtPct(t.share))
                           ]
-                        : h('span', { className: 'hc-tile-ico' }, h(Icon, { name: catOf(t.cat).icon, size: 14, color: hue, opacity: dim ? 0.5 : 1 }))
+                        : h('span', { className: 'hc-tile-ico' }, h(Icon, { name: catOf(t.cat).icon, size: 14, color: hue, opacity: dimA }))
                       : null
                 )
               )
@@ -1169,7 +1459,7 @@ function ContextPage() {
       const pct = cache.pct != null ? cache.pct : null
       cardBody = h(
         'div',
-        { className: 'hc-card hc-cache-card' },
+        { className: 'hc-card hc-cache-card hc-dotgrid' },
         pct == null
           ? h('div', { className: 'hc-muted', style: { fontSize: 12 } }, 'No prompt-cache reads recorded for this session.')
           : [
@@ -1193,16 +1483,17 @@ function ContextPage() {
         const val = totalMode ? bin.prompt : bin.delta
         const maxRef = totalMode ? maxPrompt : maxDelta
         const hpx = Math.max(2, Math.round((val / maxRef) * 40))
-        const focused = focusKey && bin.primaryCat === focusKey
-        const dim = focusKey && !focused
+        const isPeak = !totalMode && val === maxDelta && bins.length > 1
+        const hit = focusKey ? catHit(focusKey, bin.primaryCat) : false
+        const dim = focusKey && !hit
+        // opencode states: highlighted bar flips to the inverse ink (.96),
+        // dimmed drop to .30, the peak sits at .96, the rest at .80
+        const fill = hit ? 'var(--hc-text)' : totalMode ? 'var(--hc-text3)' : hueOf(bin.primaryCat)
+        const op = dim ? 0.3 : hit || isPeak ? 0.96 : totalMode ? 0.62 : 0.8
         return h('div', {
           key: i,
-          className: 'hc-bar' + (dim ? ' dim' : focused ? ' hi' : !totalMode && val === maxDelta && bins.length > 1 ? ' peak' : ' norm'),
-          style: {
-            height: hpx + 'px',
-            background: totalMode ? 'var(--hc-text3)' : hueOf(bin.primaryCat),
-            opacity: totalMode ? (dim ? 0.24 : 0.62) : undefined
-          },
+          className: 'hc-bar',
+          style: { height: hpx + 'px', background: fill, opacity: op },
           title: `#${bin.first.index}${bin.last.index !== bin.first.index ? '–' + bin.last.index : ''} · ${totalMode ? 'prompt ' + fmtTok(bin.prompt) : 'added +' + fmtTok(bin.delta)} · ${catOf(bin.primaryCat).label}`
         })
       })
@@ -1217,7 +1508,7 @@ function ContextPage() {
       cardBody = h(
         'div',
         { className: 'hc-card' },
-        h('div', { className: 'hc-chart', role: 'img', 'aria-label': `Prompt size across ${steps.length} assistant turns` }, bars),
+        h('div', { className: 'hc-chart hc-dotgrid', role: 'img', 'aria-label': `Prompt size across ${steps.length} assistant turns` }, bars),
         h('div', { className: 'hc-axis hc-num' }, h('span', null, left), h('span', null, mid), h('span', { className: 'r' }, right))
       )
     }
@@ -1253,39 +1544,46 @@ function ContextPage() {
         list.map(b => {
           const hue = hueOf(b.id)
           const share = b.tokens / Math.max(1, view.used)
-          const foc = focusKey && (focusKey === b.id || focusKey === SMALL_KEY)
-          const dim = focusKey && !foc
+          const hit = focusKey ? catHit(focusKey, b.id) : false
+          const dim = dimOf(b.id)
           const isSel = sel === b.id
-          const isOpen = Boolean(expanded[b.id])
+          const isOpen = b.id === 'unattributed' ? sel === 'unattributed' : Boolean(expanded[b.id])
           const items = b.items || []
           const allShown = Boolean(expanded[b.id + ':all'])
           const visible = allShown ? items : items.slice(0, 8)
-          const canOpen = items.length > 0 && b.id !== 'unattributed'
+          const canOpen = b.id === 'unattributed' ? true : items.length > 0
           const row = h(
             'button',
             {
               key: 'r-' + b.id,
               type: 'button',
-              className: 'hc-row' + (dim ? ' dim' : '') + (hov === b.id ? ' hov' : '') + (isSel ? ' sel' : ''),
-              onMouseEnter: () => setHov(b.id),
-              onMouseLeave: () => setHov(null),
+              className: 'hc-row' + (dim === 1 ? ' dim1' : dim === 2 ? ' dim2' : '') + (hov === b.id ? ' hov' : '') + (isSel ? ' sel' : ''),
+              onMouseEnter: () => enterHov(b.id),
+              onMouseLeave: () => leaveHov(b.id),
               onClick: () => {
                 if (!canOpen) return
+                if (b.id === 'unattributed') {
+                  setSel(v => (v === 'unattributed' ? null : 'unattributed'))
+                  return
+                }
                 setSel(v => (v === b.id ? null : b.id))
                 setExpanded(v => ({ ...v, [b.id]: !v[b.id] }))
               },
               'aria-expanded': canOpen ? isOpen : undefined
             },
-            h(Icon, { name: catOf(b.id).icon, size: 13, color: hue, opacity: dim ? 0.55 : 1 }),
+            h(Icon, { name: catOf(b.id).icon, size: 13, color: hue, opacity: dim ? (dim === 2 ? 0.7 : 0.54) : hit ? 1 : 0.9 }),
             h('span', { className: 'hc-row-lbl' }, b.label),
             h(
               'span',
-              { className: 'hc-row-bar' },
+              { className: 'hc-row-bar', style: { opacity: dim === 2 ? 0.5 : dim === 1 ? 0.4 : 1 } },
               h('i', {
                 style: {
                   width: Math.max(2, Math.min(100, share * 100)) + '%',
-                  background: foc || !focusKey ? hue : hue,
-                  opacity: dim ? 0.4 : 0.9
+                  background: hit ? 'var(--hc-text)' : hue,
+                  opacity: dim ? (dim === 2 ? 0.62 : 0.42) : 0.9,
+                  ...(b.id === 'unattributed'
+                    ? { backgroundImage: `repeating-linear-gradient(45deg, ${hue} 0 1px, transparent 1px 4px)` }
+                    : {})
                 }
               })
             ),
@@ -1294,46 +1592,56 @@ function ContextPage() {
             canOpen ? h('span', { className: 'hc-row-chev' + (isOpen ? ' open' : '') }, h(Icon, { name: 'chev', size: 11 })) : null
           )
           const sub = isOpen
-            ? h(
-                'div',
-                { key: 'x-' + b.id, className: 'hc-sub' },
-                visible.map((it, i) =>
-                  h(
-                    'button',
-                    {
-                      key: b.id + i,
-                      type: 'button',
-                      className: 'hc-sub-row',
-                      onClick: () => setRaw({ sid, profile, initialId: it.partId || null, focus: it.partId ? null : it.label }),
-                      title: `${it.label} · ${fmtInt(it.chars)} chars · click to view raw`
-                    },
-                    h('i', { className: 'hc-sub-dot', style: { background: hue, opacity: 0.85 } }),
-                    h('span', { className: 'hc-sub-lbl' }, it.label),
-                    h('span', { className: 'hc-sub-tok hc-num' }, fmtTok(it.disp != null ? it.disp : it.tokens))
-                  )
-                ),
-                h(
+            ? b.id === 'unattributed'
+              ? h(
                   'div',
-                  { className: 'hc-sub-foot' },
+                  { key: 'x-' + b.id, className: 'hc-sub' },
+                  h(
+                    'div',
+                    { className: 'hc-sub-note' },
+                    'Residual between the provider prompt total and the per-part estimate (system prompt, tool schemas and messages are measured independently, then scaled to the provider gauge). No verbatim source exists for this share.'
+                  )
+                )
+              : h(
+                  'div',
+                  { key: 'x-' + b.id, className: 'hc-sub' },
+                  visible.map((it, i) =>
+                    h(
+                      'button',
+                      {
+                        key: b.id + i,
+                        type: 'button',
+                        className: 'hc-sub-row',
+                        onClick: () => setRaw({ sid, profile, initialId: it.partId || null, focus: it.partId ? null : it.label }),
+                        title: `${it.label} · ${fmtInt(it.chars)} chars · click to view raw`
+                      },
+                      h('i', { className: 'hc-sub-dot', style: { background: hue, opacity: 0.85 } }),
+                      h('span', { className: 'hc-sub-lbl' }, it.label),
+                      h('span', { className: 'hc-sub-chev' }, h(Icon, { name: 'chev', size: 10 })),
+                      h('span', { className: 'hc-sub-tok hc-num' }, fmtTok(it.disp != null ? it.disp : it.tokens))
+                    )
+                  ),
                   items.length > 8 && !allShown
                     ? h(
                         'button',
                         {
                           type: 'button',
-                          className: 'hc-link',
+                          className: 'hc-sub-footrow',
                           onClick: () => setExpanded(v => ({ ...v, [b.id + ':all']: true }))
                         },
                         `Show ${items.length - 8} more`
                       )
                     : null,
-                  h('span', null, `Largest ${visible.length} of ${items.length} · `),
                   h(
                     'button',
-                    { type: 'button', className: 'hc-link', onClick: () => setRaw({ sid, profile, initialId: null, bucket: b.id }) },
-                    'View in Raw'
+                    {
+                      type: 'button',
+                      className: 'hc-sub-footrow',
+                      onClick: () => setRaw({ sid, profile, initialId: null, bucket: b.id })
+                    },
+                    `Largest ${visible.length} of ${items.length} · click to view all in Raw`
                   )
                 )
-              )
             : null
           return [row, sub]
         })
@@ -1398,7 +1706,11 @@ function ContextPage() {
           initialId: raw.initialId,
           initialQuery: raw.focus || null,
           initialBucket: raw.bucket || null,
-          onClose: () => setRaw(null)
+          onBusy: setRawBusy,
+          onClose: () => {
+            setRaw(null)
+            setRawBusy(false)
+          }
         })
       : null
   )

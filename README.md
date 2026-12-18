@@ -11,9 +11,10 @@ Nothing here calls a model provider. The backend is a read-only pass over the ac
 
 ## What it shows
 
-- **Header** — `~35% · ~353k / 1M · Cache hit 97.73%`. The cache figure expands into read /
-  fresh / write tokens, request count, scope, and the last request's cache read. **Raw** opens
-  the raw-context dialog; the download button exports the session snapshot as JSON.
+- **Header** — `~35% · ~353k / 1M · Cache hit 97.73%`. The cache figure is a button that
+  toggles the chart's Cache mode; its tooltip carries the read / fresh / write tokens and
+  request count. **Raw** opens the raw-context dialog; the download button exports the
+  session snapshot as JSON.
 - **Compaction rail** — 4px proportional segments per bucket with a notch at the profile's
   auto-compact threshold (`compression.threshold` in `config.yaml`).
 - **Context used** — squarified treemap of the buckets below. Buckets under 1.8% fold into an
@@ -27,6 +28,25 @@ Nothing here calls a model provider. The backend is a read-only pass over the ac
     Tool catalog · MCP instructions · Environment
   Click a row to expand its largest items; click an item to open that exact block verbatim in
   the **Raw context** dialog (All / Setup / Session filters, search, copy).
+
+## Interactions (ported from the opencode sources)
+
+- Explicit hover state machine with a **115 ms leave-grace** (60 ms in the raw modal), so
+  sweeping across tiles, rail segments, bars and ledger rows never flickers.
+- **Two-tier dimming** everywhere: hover-dim vs selection-dim with the opencode alphas
+  (tiles .62/.42, rows .70/.54, rail .36/.28, bars .30); the focused rail segment and chart
+  bars flip to the inverse ink.
+- Hover fill transitions .18 s (tiles/rows), .14 s (drilldown rows), .12 s (buttons/chips),
+  instant in the raw rail, plus press feedback; `prefers-reduced-motion` disables all of it.
+- The header **cache button toggles the chart's Cache mode** (tap again → Added); the
+  read/fresh/write/requests breakdown rides the tooltip. **Raw** dims while the dialog loads.
+- Ledger drilldown rows reveal a chevron on hover; "Show N more" and "Largest X of Y" are
+  full-width hover rows; the Unattributed row expands an explanatory note instead of Raw.
+- **Raw context dialog**: proportional **wire-order tape** with slot dividers — segments grow
+  6→10→12 px on hover/selection with a readout line (label · tokens · offset %); click a
+  segment to jump (auto scroll-into-view); **‹ ›** step through parts and auto-reset the
+  filter when the target is hidden; setup/session group headers carry counts and tokens;
+  entrance fade/scale animation; Esc and backdrop-click close.
 
 ## Buckets
 
