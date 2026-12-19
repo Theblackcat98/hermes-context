@@ -21,17 +21,24 @@ The prompt-side categories are text estimates scaled so the session's
 categories sum to its real provider-reported prompt tokens; whatever the
 estimate misses lands in ``unattributed`` (tool schemas, skills, memory and
 estimator error). Output and reasoning buckets are the real figures.
+
+Windows: ``session`` (latest only), ``24h``, ``7d``, ``30d``, ``all``. Every
+windowed endpoint accepts them; the decomposition walks transcripts newest-first
+and is bounded by ``_DECOMPOSE_LIMIT`` (``decomposed_sessions`` vs
+``sessions_in_window`` says when a window was truncated). The time series bins
+per session (24h), per day (up to ~45 days), per week, then per month.
 """
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import sqlite3
+import threading
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from fastapi import APIRouter, HTTPException, Query
 
@@ -39,9 +46,14 @@ router = APIRouter()
 
 _DAY = 86_400
 _LONG_SESSION_PROMPT = 1_500_000
-_DECOMPOSE_LIMIT = 60
+# transcript walks per windowed decomposition, newest first. Cost is linear in
+# transcript volume (~4 ms per session cold on this box's state.db), so this is
+# a latency bound for the 'all' window, not a sample size.
+_DECOMPOSE_LIMIT = 1200
+_DECOMP_LOCK = threading.Lock()
 
 _SESSIONS_WHERE = "COALESCE(api_call_count,0) > 0 AND COALESCE(hidden,0) = 0"
+Window = Literal["session", "24h", "7d", "30d", "all"]
 
 # top-level categories this backend emits (token-lens D14 palette keys)
 KNOWN_TOP = (
@@ -80,10 +92,13 @@ def _connect() -> sqlite3.Connection:
 # ── windows ──────────────────────────────────────────────────────────────────
 
 def _since(window: str) -> Optional[float]:
+    """Window start as a unix timestamp; None means 'latest session only'."""
     if window == "24h":
         return time.time() - _DAY
     if window in ("7d", "week", "30d"):
-        return time.time() - {"30d": 30 * _DAY}.get(window, 7 * _DAY)
+        return time.time() - (30 * _DAY if window == "30d" else 7 * _DAY)
+    if window == "all":
+        return 0.0
     return None  # 'session' → latest session only
 
 
@@ -109,6 +124,17 @@ def _session_rows(conn: sqlite3.Connection, window: str, limit: Optional[int] = 
     return list(conn.execute(sql, params))
 
 
+def _count_sessions(conn: sqlite3.Connection, window: str) -> int:
+    """Sessions in the window, independent of the decomposition limit."""
+    since = _since(window)
+    if since is None:
+        return len(_session_rows(conn, window))
+    row = conn.execute(
+        f"SELECT COUNT(*) FROM sessions WHERE {_SESSIONS_WHERE} AND COALESCE(started_at,0) >= ?", (since,)
+    ).fetchone()
+    return int(row[0] or 0)
+
+
 # ── token estimate (same formula as Hermes' estimate_tokens_rough) ───────────
 
 _CHARS_PER_TOKEN = 4
@@ -126,27 +152,39 @@ def est_tokens(text: Any) -> int:
     return dense + ((len(stripped.encode("utf-8", "replace")) + 3) // _CHARS_PER_TOKEN)
 
 
+# UTF-8 lead bytes of the CJK-dense block (U+1100+, U+3000+): a bytes.translate()
+# keep-mask spots them at memcpy speed, so the regex only runs on text that has
+# one. The U+2E80–U+2FFF radical rows share E2 with everyday punctuation and
+# fall through to the plain byte estimate.
+_CJK_LEAD_DELETE = bytes(b for b in range(256) if not (b == 0xE1 or 0xE3 <= b <= 0xEF))
+
+
+def _est_bytes(data: Optional[bytes]) -> int:
+    """est_tokens over UTF-8 bytes without decoding the common no-CJK case."""
+    if not data:
+        return 0
+    if not data.translate(None, _CJK_LEAD_DELETE):
+        return (len(data) + 3) // _CHARS_PER_TOKEN
+    return est_tokens(data.decode("utf-8", "replace"))
+
+
 # ── per-session decomposition ────────────────────────────────────────────────
 
-def _message_rows(conn: sqlite3.Connection, sid: str) -> List[sqlite3.Row]:
+def _message_rows(conn: sqlite3.Connection, sid: str) -> List[tuple]:
+    """(role, content, tool_calls, tool_name) as UTF-8 bytes for the session's live messages."""
     cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
     where = ["session_id = ?"]
     if "active" in cols:
         where.append("COALESCE(active, 1) = 1")
     if "compacted" in cols:
         where.append("COALESCE(compacted, 0) = 0")
-    rows = conn.execute(f"SELECT * FROM messages WHERE {' AND '.join(where)} ORDER BY id ASC", (sid,)).fetchall()
-    return [r for r in rows if (r["role"] if "role" in r.keys() else "") != "session_meta"]
-
-
-def _parse_tool_calls(raw: Any) -> List[dict]:
-    if not raw:
-        return []
-    try:
-        val = json.loads(raw) if isinstance(raw, str) else raw
-    except (ValueError, TypeError):
-        return []
-    return [c for c in val if isinstance(c, dict)] if isinstance(val, list) else []
+    sel = ", ".join(
+        f"CAST({c} AS BLOB)" if c in cols else f"NULL AS {c}" for c in ("role", "content", "tool_calls", "tool_name")
+    )
+    cur = conn.cursor()
+    cur.row_factory = None
+    cur.execute(f"SELECT {sel} FROM messages WHERE {' AND '.join(where)} ORDER BY id ASC", (sid,))
+    return [r for r in cur.fetchall() if (r[0] or b"") != b"session_meta"]
 
 
 def _system_prompt(conn: sqlite3.Connection, sess: sqlite3.Row) -> str:
@@ -160,6 +198,20 @@ def _system_prompt(conn: sqlite3.Connection, sess: sqlite3.Row) -> str:
     return str(text) if text else ""
 
 
+_SYS_EST_CACHE: Dict[str, int] = {}
+
+
+def _system_prompt_tokens(conn: sqlite3.Connection, sess: sqlite3.Row) -> int:
+    """Estimated size of the session's stored system prompt, cached by prompt hash."""
+    key = sess["system_prompt_hash"] if "system_prompt_hash" in sess.keys() else None
+    hit = _SYS_EST_CACHE.get(key) if key else None
+    if hit is None:
+        hit = est_tokens(_system_prompt(conn, sess))
+        if key:
+            _SYS_EST_CACHE[key] = hit
+    return hit
+
+
 def _decompose(conn: sqlite3.Connection, sess: sqlite3.Row) -> Dict[str, Any]:
     """Category split for one session, calibrated to its real provider totals."""
     sid = sess["id"]
@@ -169,22 +221,20 @@ def _decompose(conn: sqlite3.Connection, sess: sqlite3.Row) -> Dict[str, Any]:
         return hit[1]
 
     est: Dict[str, float] = {"history.user": 0.0, "history.assistant": 0.0, "tool_results": 0.0}
-    est["system_prompt"] = float(est_tokens(_system_prompt(conn, sess)))
+    est["system_prompt"] = float(_system_prompt_tokens(conn, sess))
 
-    for r in _message_rows(conn, sid):
-        role = str(r["role"] or "")
-        keys = set(r.keys())
-        content = (r["content"] if "content" in keys else None) or ""
-        if role == "user":
-            est["history.user"] += est_tokens(content)
-        elif role == "assistant":
-            est["history.assistant"] += est_tokens(content)
-            for call in _parse_tool_calls(r["tool_calls"] if "tool_calls" in keys else None):
-                est["history.assistant"] += est_tokens(json.dumps(call, ensure_ascii=False))
-        elif role == "tool":
-            name = (r["tool_name"] if "tool_name" in keys else None) or ""
-            payload = f"{name}\n{content}" if name else content
-            est["tool_results"] += est_tokens(payload)
+    for role, content, tool_calls, tool_name in _message_rows(conn, sid):
+        if role == b"user":
+            est["history.user"] += _est_bytes(content)
+        elif role == b"assistant":
+            est["history.assistant"] += _est_bytes(content)
+            # the stored JSON is what the provider re-reads each turn; estimating it
+            # verbatim skips a parse/re-serialise round trip for the same figure
+            if tool_calls:
+                est["history.assistant"] += _est_bytes(tool_calls)
+        elif role == b"tool":
+            payload = (tool_name + b"\n" + content) if tool_name and content else (tool_name or content)
+            est["tool_results"] += _est_bytes(payload)
 
     input_t = int(sess["input_tokens"] or 0)
     read_t = int(sess["cache_read_tokens"] or 0)
@@ -215,9 +265,19 @@ def _decompose(conn: sqlite3.Connection, sess: sqlite3.Row) -> Dict[str, Any]:
     return out
 
 
-def _window_decomposition(conn: sqlite3.Connection, window: str) -> List[Dict[str, Any]]:
+def _decompose_many(conn: sqlite3.Connection, rows: List[sqlite3.Row]) -> List[Dict[str, Any]]:
+    # one cold transcript walk at a time: the page fires /categories and
+    # /timeseries together, and two unlocked walks would decompose the same
+    # sessions twice under the GIL. Warm cache hits cost nothing, so the second
+    # caller just waits for the first and reads the cache.
+    with _DECOMP_LOCK:
+        return [_decompose(conn, r) for r in rows]
+
+
+def _window_decomposition(conn: sqlite3.Connection, window: str) -> Tuple[List[Dict[str, Any]], int]:
+    """Decompositions for the window (newest first, bounded) and the true session count."""
     rows = _session_rows(conn, window, limit=_DECOMPOSE_LIMIT)
-    return [_decompose(conn, r) for r in rows]
+    return _decompose_many(conn, rows), _count_sessions(conn, window)
 
 
 def _sum_categories(decos: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -234,23 +294,13 @@ def _sum_categories(decos: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def _cache_rate(conn: sqlite3.Connection, window: str) -> Tuple[Optional[float], int]:
-    since = _since(window)
-    if since is None:
-        sql = (
-            "SELECT SUM(COALESCE(input_tokens,0)) i, SUM(COALESCE(cache_read_tokens,0)) r,"
-            f" SUM(COALESCE(cache_write_tokens,0)) w, COUNT(*) n FROM sessions WHERE {_SESSIONS_WHERE}"
-        )
-        row = conn.execute(sql).fetchone()
-    else:
-        sql = (
-            "SELECT SUM(COALESCE(input_tokens,0)) i, SUM(COALESCE(cache_read_tokens,0)) r,"
-            f" SUM(COALESCE(cache_write_tokens,0)) w, COUNT(*) n FROM sessions WHERE {_SESSIONS_WHERE}"
-            " AND COALESCE(started_at,0) >= ?"
-        )
-        row = conn.execute(sql, (since,)).fetchone()
-    denom = (row["i"] or 0) + (row["r"] or 0) + (row["w"] or 0)
-    rate = (row["r"] or 0) / denom if denom else None
-    return rate, int(row["n"] or 0)
+    """(cache hit rate, sessions) over the window's own sessions — 'session' means the latest one."""
+    rows = _session_rows(conn, window)
+    inp = sum(int(r["input_tokens"] or 0) for r in rows)
+    read = sum(int(r["cache_read_tokens"] or 0) for r in rows)
+    write = sum(int(r["cache_write_tokens"] or 0) for r in rows)
+    denom = inp + read + write
+    return ((read / denom) if denom else None), len(rows)
 
 
 # ── deterministic findings ───────────────────────────────────────────────────
@@ -379,7 +429,7 @@ def meta() -> Dict[str, Any]:
 
 
 @router.get("/summary")
-def summary(window: str = Query("7d")) -> Dict[str, Any]:
+def summary(window: Window = Query("7d")) -> Dict[str, Any]:
     conn = _connect()
     try:
         rows = _session_rows(conn, window)
@@ -407,10 +457,10 @@ def summary(window: str = Query("7d")) -> Dict[str, Any]:
 
 
 @router.get("/categories")
-def categories(window: str = Query("7d")) -> Dict[str, Any]:
+def categories(window: Window = Query("7d")) -> Dict[str, Any]:
     conn = _connect()
     try:
-        decos = _window_decomposition(conn, window)
+        decos, n_sessions = _window_decomposition(conn, window)
         agg = _sum_categories(decos)
         return {
             "window": window,
@@ -418,34 +468,67 @@ def categories(window: str = Query("7d")) -> Dict[str, Any]:
             "children": {},
             "total": agg["total"] or 1,
             "decomposed_sessions": len(decos),
+            "sessions_in_window": n_sessions,
+            "partial": len(decos) < n_sessions,
         }
     finally:
         conn.close()
 
 
+def _bin_for(span_days: float) -> str:
+    """Day bars up to ~45 columns, then weeks, then months — keeps bars legible on 'all'."""
+    if span_days <= 45:
+        return "day"
+    return "week" if span_days <= 730 else "month"
+
+
+def _bucket(ts: float, bin_: str) -> Tuple[str, int, str, str]:
+    """(key, sort order, tooltip label, axis label) for a session start under the binning."""
+    d = datetime.fromtimestamp(ts).date()
+    if bin_ == "week":
+        start = d - timedelta(days=d.weekday())
+        short = f"{start.strftime('%b')} {start.day}"
+        return start.isoformat(), start.toordinal(), f"Week of {short}", short
+    if bin_ == "month":
+        start = d.replace(day=1)
+        label = start.strftime("%b %Y")
+        return start.isoformat(), start.toordinal(), label, label
+    short = f"{d.strftime('%b')} {d.day}"
+    return d.isoformat(), d.toordinal(), d.isoformat(), short
+
+
 @router.get("/timeseries")
-def timeseries(window: str = Query("24h")) -> Dict[str, Any]:
+def timeseries(window: Window = Query("24h")) -> Dict[str, Any]:
     conn = _connect()
     try:
         per_session = window == "24h"
         decos: Dict[str, Dict[str, Any]] = {}
+        bin_ = "session"
         if per_session:
-            for r in _session_rows(conn, "24h", limit=40):
-                decos[r["id"]] = _decompose(conn, r)
-                decos[r["id"]]["_order"] = float(r["started_at"] or 0)
+            for d in _decompose_many(conn, _session_rows(conn, "24h", limit=40)):
+                d["_order"] = float(d["started_at"] or 0)
+                decos[d["id"]] = d
         else:
-            since = _since(window) or (time.time() - 7 * _DAY)
+            since = _since(window)
+            if since is None:  # 'session' is mapped to 24h by the page; keep a sane fallback
+                since = time.time() - 7 * _DAY
             rows = list(conn.execute(
                 f"SELECT * FROM sessions WHERE {_SESSIONS_WHERE} AND COALESCE(started_at,0) >= ?"
                 " ORDER BY started_at ASC", (since,)))
-            day_sessions: Dict[str, List[sqlite3.Row]] = {}
+            starts = [float(r["started_at"] or 0) for r in rows]
+            if since <= 0:
+                span_days = ((time.time() - min(starts)) / _DAY) if starts else 0.0
+            else:
+                span_days = (time.time() - since) / _DAY
+            bin_ = _bin_for(span_days)
+            bins: Dict[str, List[sqlite3.Row]] = {}
             for r in rows:
-                day = time.strftime("%Y-%m-%d", time.localtime(float(r["started_at"] or 0)))
-                day_sessions.setdefault(day, []).append(r)
-            for day, srows in day_sessions.items():
-                agg = _sum_categories([_decompose(conn, r) for r in srows])
-                agg["_order"] = time.mktime(time.strptime(day, "%Y-%m-%d"))
-                decos[day] = agg
+                bins.setdefault(_bucket(float(r["started_at"] or 0), bin_)[0], []).append(r)
+            for key, srows in bins.items():
+                _, order, label, short = _bucket(float(srows[0]["started_at"] or 0), bin_)
+                agg = _sum_categories(_decompose_many(conn, srows))
+                agg["_order"], agg["_label"], agg["_short"] = order, label, short
+                decos[key] = agg
 
         totals_by_cat: Dict[str, float] = {}
         for d in decos.values():
@@ -456,43 +539,80 @@ def timeseries(window: str = Query("24h")) -> Dict[str, Any]:
 
         bars = []
         for key in sorted(decos, key=lambda k: decos[k]["_order"]):
-            cats = decos[key]["categories"]
+            d = decos[key]
             segs: Dict[str, int] = {}
             other = 0.0
-            for k, v in cats.items():
+            for k, v in d["categories"].items():
                 if k in top:
                     segs[k] = int(v)
                 else:
                     other += v
             if other >= 0.5 and "other" in stack:
                 segs["other"] = int(round(other))
-            bars.append({
-                "label": str(key),
+            bar: Dict[str, Any] = {
+                "label": d.get("_label", str(key)),
                 "segments": {c: segs[c] for c in stack if c in segs},
                 "estimated": False,
-            })
-        return {"window": "24h" if per_session else "7d", "bars": bars, "stack_categories": stack}
+            }
+            if per_session:
+                bar["session_id"] = str(key)
+            elif d.get("_short"):
+                bar["label_short"] = d["_short"]
+            bars.append(bar)
+        return {"window": "24h" if per_session else window, "bin": bin_, "bars": bars, "stack_categories": stack}
     finally:
         conn.close()
 
 
+def _by_model_where(window: str, conn: sqlite3.Connection) -> Tuple[str, List[Any]]:
+    """(SQL predicate over session_model_usage, params) for the window; '' means every row."""
+    if window == "session":
+        latest = _session_rows(conn, "session")
+        return ("session_id = ?", [latest[0]["id"]]) if latest else ("0", [])
+    if window == "all":
+        return "", []
+    days = {"24h": 1, "30d": 30}.get(window, 7)
+    return "COALESCE(last_seen,0) >= ?", [time.time() - days * _DAY]
+
+
 @router.get("/by-model")
-def by_model(window: str = Query("7d")) -> Dict[str, Any]:
+def by_model(window: Window = Query("7d")) -> Dict[str, Any]:
     conn = _connect()
     try:
-        days = {"24h": 1, "30d": 30}.get(window, 7)
-        since = time.time() - days * _DAY
-        rows = list(conn.execute(
+        sql = (
             "SELECT model, SUM(api_call_count) AS calls, SUM(input_tokens) AS input,"
             " SUM(output_tokens) AS output FROM session_model_usage"
-            " WHERE COALESCE(last_seen,0) >= ? GROUP BY model ORDER BY input DESC", (since,)))
-        return {
-            "models": [
-                {"model": r["model"], "input": int(r["input"] or 0),
-                 "output": int(r["output"] or 0), "calls": int(r["calls"] or 0)}
-                for r in rows
-            ],
-        }
+        )
+        where, params = _by_model_where(window, conn)
+        if where:
+            sql += " WHERE " + where
+        sql += " GROUP BY model ORDER BY input DESC"
+        models = [
+            {"model": r["model"], "input": int(r["input"] or 0),
+             "output": int(r["output"] or 0), "calls": int(r["calls"] or 0)}
+            for r in conn.execute(sql, params)
+        ]
+        # sessions behind each model total, same window filter as the totals above
+        sess_sql = (
+            "SELECT u.model, s.id, s.title, SUM(u.input_tokens) AS input, SUM(u.api_call_count) AS calls,"
+            " MAX(COALESCE(u.last_seen,0)) AS last_seen"
+            " FROM session_model_usage u JOIN sessions s ON s.id = u.session_id"
+        )
+        sess_where, sess_params = _by_model_where(window, conn)
+        if sess_where:
+            sess_sql += " WHERE " + sess_where
+        sess_sql += " GROUP BY u.model, s.id ORDER BY u.model, last_seen DESC"
+        by_model: Dict[str, List[Dict[str, Any]]] = {}
+        for r in conn.execute(sess_sql, sess_params):
+            by_model.setdefault(r["model"], []).append({
+                "id": r["id"], "title": r["title"],
+                "input": int(r["input"] or 0), "calls": int(r["calls"] or 0),
+            })
+        for m in models:
+            sl = by_model.get(m["model"], [])
+            m["session_count"] = len(sl)
+            m["sessions"] = sl[:8]
+        return {"models": models}
     finally:
         conn.close()
 
@@ -540,7 +660,7 @@ def session_detail(session_id: str) -> Dict[str, Any]:
 
 
 @router.get("/suggestions")
-def suggestions(window: str = Query("7d")) -> Dict[str, Any]:
+def suggestions(window: Window = Query("7d")) -> Dict[str, Any]:
     conn = _connect()
     try:
         observed = int(conn.execute(

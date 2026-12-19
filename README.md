@@ -7,9 +7,10 @@ drilldown and a raw-context viewer.
 
 > **Also in this repo:** `token-lens/` — the Token Lens Webapp/Desktop page in the same
 > OpenCode Context design language, with its own **read-only analytics backend over
-> Hermes' state.db** (v0.3): windowed usage summaries, a per-session category
-> decomposition, stacked time series, per-model totals, session drilldowns and
-> deterministic reduction findings. Every figure is provider-reported usage Hermes
+> Hermes' state.db** (v0.4): five windows (last session · 24h · 7d · 30d · all time)
+> for the summary, category decomposition, time series (per session, day, week or
+> month as the span grows), per-model totals and deterministic reduction findings.
+> Every figure is provider-reported usage Hermes
 > already persists (`sessions` + `session_model_usage`); the prompt-side categories are
 > text estimates scaled to each session's real prompt tokens, with the residue in
 > `unattributed`. No recorder, no hooks, no LLM, no billing pipeline — token-lens

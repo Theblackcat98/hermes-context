@@ -1,4 +1,4 @@
 name: token-lens
-version: "0.3.0"
-description: "Token Lens — context and cache analytics over Hermes' own session database. Windows, per-session category decomposition, cache-rate trends, per-model totals and deterministic reduction findings. Reads state.db read-only; no recorder, no hooks, no LLM."
+version: "0.4.0"
+description: "Token Lens — context and cache analytics over Hermes' own session database. Last-session / 24h / 7d / 30d / all-time windows, per-session category decomposition, binned token time series, per-model totals and deterministic reduction findings. Reads state.db read-only; no recorder, no hooks, no LLM."
 author: Theblackcat98

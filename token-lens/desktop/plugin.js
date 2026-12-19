@@ -17,8 +17,14 @@
  * chip selectors, dotgrid chart cards, dialog modals, skeletons,
  * prefers-reduced-motion, 640/420px collapse; squarified treemap with
  * two-tier hover/selection dimming; D14 palette slots unchanged; button
- * min-height reset (mobile host inflation) and dark-text-on-accent primary
- * buttons (--ui-accent is near-white in dark themes).
+ * min-height reset (mobile host inflation). Tags use the ledger grammar
+ * (.5px line, 4px radius, muted ink; risk only tints the text).
+ *
+ * Windows: Last session · 24 hrs · 7 days · 30 days · All time — every query
+ * (summary, categories, timeseries, by-model, findings) follows the chip. The
+ * chart is per-session on 24h and otherwise binned by the backend (day → week →
+ * month as the span grows). Findings show headline + risk + evidence only; the
+ * numbered plan text and its Copy button were dropped (v0.4).
  */
 
 import { createElement as h, useCallback, useEffect, useRef, useState } from 'react'
@@ -46,13 +52,24 @@ const S = {
   recorderBanner: "Token Lens isn't recording — restart your gateway/CLI session (hooks load at process start).",
   gatePreData: (n, min) => `Findings appear after ${min} recorded sessions — ${n}/${min} so far.`,
   findingsNote: 'Deterministic findings only — AI evaluation is not part of this backend.',
-  copied: 'Copied ✓',
-  copyPlan: 'Copy plan',
   dailyHeading: 'Daily tokens by category',
+  weeklyHeading: 'Weekly tokens by category',
+  monthlyHeading: 'Monthly tokens by category',
   perSessionHeading: 'Tokens by session',
+  coverage: (n, total) => `newest ${fmtInt(n)} of ${fmtInt(total)} sessions`,
   errorRetry: "Couldn't load · Retry",
   suggUnavailable: "Couldn't load suggestions"
 }
+
+// window chips: id is the backend's `window` value
+const WINDOWS = [
+  { id: 'session', label: 'Last session' },
+  { id: '24h', label: '24 hrs' },
+  { id: '7d', label: '7 days' },
+  { id: '30d', label: '30 days' },
+  { id: 'all', label: 'All time' }
+]
+const tsHeading = bin => (bin === 'session' ? S.perSessionHeading : bin === 'week' ? S.weeklyHeading : bin === 'month' ? S.monthlyHeading : S.dailyHeading)
 
 // ── number formatting (hermes-context style) ──────────────────────────────
 function fmtTok(n) {
@@ -220,16 +237,12 @@ const CSS = `
 }
 .tl-btn:hover{background:var(--tl-hover);color:var(--tl-text);}
 .tl-btn:active{background:var(--tl-press);}
-.tl-btn.primary{background:var(--tl-accent);color:var(--ui-bg-editor,#101010);font-weight:600;height:26px;padding:0 10px;font-size:12px;}
-.tl-btn.primary:hover{filter:brightness(1.08);background:var(--tl-accent);color:var(--ui-bg-editor,#101010);}
-.tl-btn.primary:active{filter:brightness(.92);}
-.tl-btn.big{height:30px;padding:0 14px;font-size:12.5px;}
-.tl-tag{font-size:10.5px;padding:1px 7px;border-radius:999px;border:1px solid var(--tl-line);display:inline-block;color:var(--tl-text3);white-space:nowrap;}
-.tl-tag.exact{color:var(--tl-accent);border-color:color-mix(in srgb,var(--tl-accent) 55%,transparent);}
+.tl-tag{font-size:10.5px;line-height:16px;padding:0 6px;border-radius:4px;border:.5px solid var(--tl-line);display:inline-block;color:var(--tl-text3);white-space:nowrap;}
+.tl-tag.exact{color:var(--tl-text2);}
 .tl-tag.est{color:var(--tl-warn);border-style:dashed;}
-.tl-tag.risk-low{color:var(--tl-accent);border-color:color-mix(in srgb,var(--tl-accent) 55%,transparent);}
-.tl-tag.risk-medium{color:var(--tl-warn);border-color:color-mix(in srgb,var(--tl-warn) 55%,transparent);}
-.tl-tag.risk-high{color:var(--tl-danger);border-color:color-mix(in srgb,var(--tl-danger) 55%,transparent);}
+.tl-tag.risk-low{color:var(--tl-text3);}
+.tl-tag.risk-medium{color:var(--tl-warn);border-color:color-mix(in srgb,var(--tl-warn) 35%,var(--tl-line));}
+.tl-tag.risk-high{color:var(--tl-danger);border-color:color-mix(in srgb,var(--tl-danger) 35%,var(--tl-line));}
 .tl-rail{position:relative;height:8px;margin:8px 0 2px;flex-shrink:0;}
 .tl-rail-track{position:absolute;left:0;right:0;top:2px;height:4px;border-radius:2px;background:var(--tl-card2);}
 .tl-rail-segs{position:absolute;left:0;right:0;top:2px;height:4px;display:flex;gap:1px;align-items:center;overflow:hidden;border-radius:2px;}
@@ -243,10 +256,6 @@ const CSS = `
 .tl-sugg-title{font-size:14px;font-weight:500;letter-spacing:-.01em;margin:3px 0 5px;display:flex;align-items:center;gap:7px;flex-wrap:wrap;}
 .tl-ev{font-size:12px;color:var(--tl-text3);}
 .tl-ev + .tl-ev{margin-top:2px;}
-.tl-plan{font-family:var(--tl-mono);font-size:11.5px;line-height:1.55;color:var(--tl-text2);
-  background:var(--tl-card);border:.5px solid var(--tl-line);border-radius:6px;
-  padding:8px 11px;margin-top:9px;white-space:pre-wrap;word-break:break-word;}
-.tl-actions{display:flex;gap:6px;margin-top:9px;align-items:center;flex-wrap:wrap;}
 .tl-map-tray{position:relative;padding:3px;border-radius:7px;background:var(--tl-card);border:.5px solid var(--tl-line);width:100%;box-sizing:border-box;}
 .tl-map-inner{position:relative;width:100%;}
 .tl-tile{position:absolute;padding:1px;border:none;background:none;cursor:pointer;border-radius:5px;}
@@ -326,7 +335,7 @@ const CSS = `
   animation:tlFade .15s ease-out;
 }
 .tl-dialog{
-  width:min(860px,100%);height:min(84vh,720px);background:var(--ui-bg-card,var(--ui-bg-elevated,#141416));
+  width:min(860px,100%);height:auto;max-height:min(84vh,720px);background:var(--ui-bg-card,var(--ui-bg-elevated,#141416));
   border:1px solid var(--tl-line2);border-radius:10px;display:flex;flex-direction:column;overflow:hidden;
   box-shadow:0 24px 64px rgba(0,0,0,.5);color:var(--tl-text);
   animation:tlPop .18s cubic-bezier(.2,.8,.3,1);
@@ -705,25 +714,6 @@ function CategoryLedger({ entries, total, sel, hov, onSel, onEnter, onLeave, exp
 }
 
 // ── suggestions ───────────────────────────────────────────────────────────
-function CopyPlanButton({ sugg }) {
-  const [copied, setCopied] = useState(false)
-
-  const copy = () => {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(sugg.plan_md || '').then(() => {
-        setCopied(true)
-        setTimeout(() => setCopied(false), 2000)
-      })
-    }
-  }
-
-  return h(
-    'div',
-    { className: 'tl-actions' },
-    h('button', { type: 'button', className: 'tl-btn primary', onClick: copy }, copied ? S.copied : S.copyPlan)
-  )
-}
-
 function TopSuggestion({ sugg }) {
   const evidence = String(sugg.evidence || '').split('\n')
   return h(
@@ -734,9 +724,7 @@ function TopSuggestion({ sugg }) {
     evidence[0] ? h('div', { className: 'tl-ev' }, evidence[0]) : null,
     evidence
       .slice(1)
-      .map((line, i) => h('div', { key: i, className: 'tl-ev' }, line)),
-    h('div', { className: 'tl-plan' }, sugg.plan_md),
-    h(CopyPlanButton, { sugg })
+      .map((line, i) => h('div', { key: i, className: 'tl-ev' }, line))
   )
 }
 
@@ -766,15 +754,21 @@ function SiblingRow({ sugg, expanded, onToggle }) {
       ? h(
           'div',
           { className: 'tl-sub' },
-          h('div', { className: 'tl-ev' }, sugg.evidence),
-          h('div', { className: 'tl-plan' }, sugg.plan_md),
-          h(CopyPlanButton, { sugg })
+          String(sugg.evidence || '')
+            .split('\n')
+            .map((line, i) => h('div', { key: i, className: 'tl-ev' }, line))
         )
       : null
   )
 }
 
 // ── stacked time series (category-stacked only — board rule D20) ──────────
+// axis text: the backend's short label for binned bars, the id tail for sessions
+function axisLabel(bar) {
+  if (!bar) return ''
+  return bar.label_short || String(bar.label).slice(-8)
+}
+
 function StackedBars({ data, heading, onBarClick }) {
   if (!data) return null
   const bars = data.bars || []
@@ -833,9 +827,9 @@ function StackedBars({ data, heading, onBarClick }) {
       h(
         'div',
         { className: 'tl-axis tl-num' },
-        h('span', null, bars.length ? String(bars[0].label).slice(-8) : ''),
+        h('span', null, axisLabel(bars[0])),
         h('span', null, bars.length > 1 && peakIdx >= 0 ? `peak ${fmtTok(max)}` : ''),
-        h('span', { className: 'r' }, bars.length ? String(bars[bars.length - 1].label).slice(-8) : '')
+        h('span', { className: 'r' }, axisLabel(bars[bars.length - 1]))
       )
     ),
     h('div', { className: 'tl-foot' })
@@ -843,18 +837,27 @@ function StackedBars({ data, heading, onBarClick }) {
 }
 
 // ── by model as ledger rows ───────────────────────────────────────────────
-function ByModelRows({ models }) {
+function ByModelRows({ models, onOpen }) {
+  const [expanded, setExpanded] = useState(null)
   const list = models || []
   if (!list.length) return h('div', { className: 'tl-muted', style: { fontSize: 12, padding: '8px 2px' } }, S.emptyWindow)
   const maxIn = Math.max(1, ...list.map(m => m.input || 0))
   return h(
     'div',
     { className: 'tl-rows' },
-    list.map(m => {
+    list.flatMap(m => {
       const share = (m.input || 0) / maxIn
-      return h(
-        'div',
-        { key: m.model, className: 'tl-row', style: { cursor: 'default' } },
+      const open = expanded === m.model
+      const row = h(
+        'button',
+        {
+          key: m.model,
+          type: 'button',
+          className: 'tl-row' + (open ? ' sel' : ''),
+          'aria-expanded': open,
+          title: 'Sessions using this model',
+          onClick: () => setExpanded(open ? null : m.model)
+        },
         h(Icon, { name: 'code', size: 13, color: 'var(--tl-text4)', opacity: 0.9 }),
         h('span', { className: 'tl-row-lbl' }, m.model),
         h(
@@ -863,8 +866,33 @@ function ByModelRows({ models }) {
           h('i', { style: { width: Math.max(2, Math.min(100, share * 100)) + '%', background: 'var(--tl-text3)', opacity: 0.75 } })
         ),
         h('span', { className: 'tl-row-tok tl-num', style: { width: 110 } }, `${fmtTok(m.input)} in · ${fmtTok(m.output)} out`),
-        h('span', { className: 'tl-row-pct tl-num', style: { width: 52 } }, fmtInt(m.calls))
+        h('span', { className: 'tl-row-pct tl-num', style: { width: 52 } }, fmtInt(m.calls)),
+        h('span', { className: 'tl-row-chev' + (open ? ' open' : '') }, h(Icon, { name: 'chev', size: 11 }))
       )
+      if (!open) return [row, null]
+      const sl = m.sessions || []
+      const subs = sl.map(s =>
+        h(
+          'button',
+          {
+            key: s.id,
+            type: 'button',
+            className: 'tl-sub-row',
+            title: 'Open session breakdown',
+            onClick: () => onOpen(s.id)
+          },
+          h('span', { className: 'tl-sub-lbl' }, s.title || s.id),
+          h('span', { className: 'tl-sub-tok tl-num' }, fmtTok(s.input) + ' · ' + fmtInt(s.calls) + ' calls')
+        )
+      )
+      if (!sl.length) {
+        subs.push(h('div', { key: m.model + '-empty', className: 'tl-sub-row', style: { cursor: 'default' } },
+          h('span', { className: 'tl-sub-tok tl-num' }, 'No sessions in this window')))
+      } else if ((m.session_count || 0) > sl.length) {
+        subs.push(h('div', { key: m.model + '-more', className: 'tl-sub-row', style: { cursor: 'default' } },
+          h('span', { className: 'tl-sub-tok tl-num' }, '… ' + (m.session_count - sl.length) + ' more sessions')))
+      }
+      return [row, h('div', { key: m.model + '-sub', className: 'tl-sub' }, subs)]
     })
   )
 }
@@ -973,8 +1001,8 @@ function TokenLensBody() {
     refetchOnWindowFocus: false
   })
   const suggSt = useQuery({
-    queryKey: ['token-lens', 'suggestions'],
-    queryFn: () => rest('/suggestions'),
+    queryKey: ['token-lens', 'suggestions', window_],
+    queryFn: () => rest('/suggestions?window=' + window_),
     retry: false,
     staleTime: 20000,
     refetchOnWindowFocus: false
@@ -1042,23 +1070,23 @@ function TokenLensBody() {
     h(
       'div',
       { className: 'tl-chips', role: 'tablist', 'aria-label': 'Analytics window' },
-      ['session', '24h', '7d'].map(w =>
+      WINDOWS.map(({ id, label }) =>
         h(
           'button',
           {
-            key: w,
+            key: id,
             type: 'button',
             role: 'tab',
-            'aria-selected': window_ === w,
-            className: 'tl-chip' + (window_ === w ? ' on' : ''),
+            'aria-selected': window_ === id,
+            className: 'tl-chip' + (window_ === id ? ' on' : ''),
             onClick: () => {
-              setWindow(w)
+              setWindow(id)
               setDrill(null)
               setSelCat(null)
               resetCat()
             }
           },
-          w === 'session' ? 'Last session' : w === '24h' ? '24 hrs' : '7 days'
+          label
         )
       )
     ),
@@ -1188,7 +1216,22 @@ function TokenLensBody() {
           h(
             'div',
             null,
-            h('div', { className: 'tl-sec-h' }, h('span', { className: 'tl-sec-t' }, S.wasteMapHeading)),
+            h(
+              'div',
+              { className: 'tl-sec-h' },
+              h('span', { className: 'tl-sec-t' }, S.wasteMapHeading),
+              catSt.data && catSt.data.partial
+                ? h(
+                    'span',
+                    {
+                      className: 'tl-meta tl-num',
+                      style: { marginLeft: 0 },
+                      title: 'The window has more sessions than one pass decomposes; shares are from its newest sessions.'
+                    },
+                    S.coverage(catSt.data.decomposed_sessions, catSt.data.sessions_in_window)
+                  )
+                : null
+            ),
             catSt.isLoading
               ? h(Skeleton, { hgt: 96 })
               : catSt.isError
@@ -1231,7 +1274,7 @@ function TokenLensBody() {
             h(
               'div',
               { className: 'tl-sec-h' },
-              h('span', { className: 'tl-sec-t' }, tsSt.data && tsSt.data.window === '24h' ? S.perSessionHeading : S.dailyHeading)
+              h('span', { className: 'tl-sec-t' }, tsHeading(tsSt.data && tsSt.data.bin))
             ),
             tsSt.isLoading
               ? h(Skeleton, { hgt: 90 })
@@ -1239,10 +1282,10 @@ function TokenLensBody() {
                 ? h(ErrorRetry, { onRetry: () => tsSt.refetch() })
                 : h(StackedBars, {
                     data: tsSt.data,
-                    heading: tsSt.data.window === '24h' ? S.perSessionHeading : S.dailyHeading,
+                    heading: tsHeading(tsSt.data.bin),
                     onBarClick:
-                      tsSt.data.window === '24h'
-                        ? b => setDrill(drill === b.label ? null : b.label)
+                      tsSt.data.bin === 'session'
+                        ? b => setDrill(drill === (b.session_id || b.label) ? null : b.session_id || b.label)
                         : null
                   })
           ),
@@ -1263,7 +1306,7 @@ function TokenLensBody() {
               ? h(Skeleton, { hgt: 60 })
               : modelsSt.isError
                 ? h(ErrorRetry, { onRetry: () => modelsSt.refetch() })
-                : h(ByModelRows, { models: modelsSt.data && modelsSt.data.models })
+                : h(ByModelRows, { models: modelsSt.data && modelsSt.data.models, onOpen: setDrill })
           )
         ],
     drill ? h(Drilldown, { sessionId: drill, onClose: () => setDrill(null) }) : null
